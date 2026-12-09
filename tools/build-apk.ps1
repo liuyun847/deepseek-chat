@@ -1,4 +1,4 @@
-#requires -Version 7
+﻿#requires -Version 7
 <#
 .SYNOPSIS
     构建 APK。零 Gradle、零 Maven 依赖，链路为 aapt2 -> javac -> d8 -> jar -> zipalign -> apksigner。
@@ -20,7 +20,7 @@
       2. aapt2 compile：android\res\ -> *.flat
       3. aapt2 link：.flat + AndroidManifest + assets -> base.apk，同时产出 R.java
       3.5 修正 assets 条目名分隔符（Windows 上 aapt2 会写成反斜杠 -> 应用白屏）
-      4. javac：MainActivity.java + R.java -> .class
+      4. javac：android\java 下全部 .java + R.java -> .class
       5. d8：.class + android\libs\*.jar -> classes.dex
       6. jar：把 classes.dex 塞进 base.apk
       7. zipalign：4 字节对齐（必须在签名之前）

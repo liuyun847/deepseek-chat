@@ -10,7 +10,7 @@
  * 构建时由 tools/build-apk.ps1 从 android/shell/ 拷进 APK 的 assets/shell.js ——
  * 它不参与前端构建，dist/index.html 里也没有它（网页形态下没有这个文件，只有壳里才有）。
  *
- * 五件事，前四件都是 WebView 缺浏览器那一层能力、页面里补不了：
+ * 六件事，前四件都是 WebView 缺浏览器那一层能力、页面里补不了：
  *
  *   1. 返回键：前端是单页应用、没有 history 路由，系统返回键无从判断"该关哪个界面"。
  *      这里给原生一个 window.__dsBack()，从离用户最近的一层往外回退，返回 true 表示这次
@@ -51,6 +51,11 @@
  *      （DownloadListener 也拿不到 blob: 的内容 —— 它只活在渲染进程里）。
  *      所以这里在捕获阶段拦下带 download 属性的 blob: 链接，自己 fetch 出内容，
  *      读成 base64 交给原生走系统文件选择器落盘。
+ *
+ *   6. 手机当数据主机（阶段 1）：把原生 startHost/stopHost/getHostStatus 包成
+ *      window.__dsHost（start/stop/status 三个方法，返回状态对象而不是 JSON 字符串）。
+ *      阶段 1 没有正式开关界面（开关暂时靠 adb intent extra 或这个对象），阶段 2 的设置页
+ *      直接调它。见下面「手机当数据主机」一节。
  */
 (function () {
   if (window.__dsShell) return
@@ -131,13 +136,51 @@
   window.__dsSync = {
     available: tlsBridgeAvailable,
 
-    /** 读本机固定的指纹（小写十六进制）；桥不在或没固定时返回空串 */
+    /** 读本机固定的指纹（小写十六进制，默认槽）；桥不在或没固定时返回空串 */
     getTlsPin: function () {
       if (!tlsBridgeAvailable || typeof tlsBridge.getSyncTlsPin !== 'function') return ''
       try {
         return String(tlsBridge.getSyncTlsPin() || '')
       } catch (e) {
         return ''
+      }
+    },
+
+    /**
+     * 读某个地址单独固定过的指纹（阶段 4 的多 pin 槽）。
+     *
+     * 与 getTlsPin 的分工：getTlsPin 是「默认槽」（老版本唯一的那个键），
+     * 这里是「按 host:port 分槽」的那一格。页面侧的回落规则是「先问这里，空了再问默认槽」
+     * （见 src/services/sync/tls.ts 的 readSyncTlsPin）。
+     *
+     * @param {string} url 目标地址（https://host:port/… 或裸 host:port）
+     * @returns {string} 规范指纹；桥不在、没固定过或地址不合法时为空串
+     */
+    getTlsPinFor: function (url) {
+      if (!tlsBridgeAvailable || typeof tlsBridge.getSyncTlsPinFor !== 'function') return ''
+      try {
+        return String(tlsBridge.getSyncTlsPinFor(String(url || '')) || '')
+      } catch (e) {
+        return ''
+      }
+    },
+
+    /**
+     * 给某个地址单独固定指纹（空串 = 清掉这一格）。
+     *
+     * @param {string} url 目标地址
+     * @param {string} fingerprint 任意写法，冒号/空格会被去掉并转小写
+     * @returns {boolean} true = 已交给原生；false = 桥不在、地址解析不出来或格式不对
+     */
+    setTlsPinFor: function (url, fingerprint) {
+      if (!tlsBridgeAvailable || typeof tlsBridge.setSyncTlsPinFor !== 'function') return false
+      var text = String(fingerprint === null || fingerprint === undefined ? '' : fingerprint)
+      var value = text.replace(/[^0-9a-zA-Z]/g, '').toLowerCase()
+      if (value && !/^[0-9a-f]{64}$/.test(value)) return false
+      try {
+        return tlsBridge.setSyncTlsPinFor(String(url || ''), value) === true
+      } catch (e) {
+        return false
       }
     },
 
@@ -235,6 +278,185 @@
       }
       slot(value && typeof value === 'object' ? value : { ok: false, reason: 'error' })
       return true
+    },
+  }
+
+  // ── 手机当数据主机（阶段 3）───────────────────────────────────────────────
+  //
+  // 原生侧（MainActivity.Bridge → HostRuntime / HostService → host/HostServer）提供：
+  //   startHost()                   打开（前台 Service 接管生命周期），返回状态 JSON
+  //   stopHost()                    关闭（端口释放、通知消失），返回状态 JSON
+  //   getHostStatus()               只读状态，返回状态 JSON
+  //   setHostPort(port)             改端口（运行中会重启监听），返回状态 JSON
+  //   setHostMasterToken(token)     设/清主口令，返回状态 JSON
+  //   hostGroup()                   组信息，返回 {ok, group} 或 {ok:false, code, error}
+  //   hostCreateGroup(id, name, gn) 建组，响应与 POST /api/group/create 同形
+  //   hostInvite()                  生成配对码，响应与 POST /api/group/invite 同形
+  //   hostRevoke(deviceId)          移除成员，响应与 POST /api/group/revoke 同形
+  //   hostImportRecords(json)       把本机页面记录推进主机（阶段 4），响应与 POST /api/host/import 同形
+  //   hostExportState()             把主机全量导给页面（阶段 4），响应与 GET /api/host/export 同形
+  // 状态字段（running / port / certFingerprint / groupId / error …）见
+  // HostServer.Status#toJson —— 那是唯一的定义处，不要在这里另写一份字段说明。
+  //
+  // 本对象只做四件事：能力探测（浏览器里没有桥）、JSON 解析容错、异常吞掉、参数透传。
+  // 页面拿到的永远是「对象或 null」，不用关心桥回的是字符串。
+  // 组操作的响应体与电脑版 HTTP 端点同形，所以设置页可以直接复用 PairQr 那张二维码。
+
+  var hostBridge = window.__DS_BRIDGE__
+  var hostBridgeAvailable = !!(hostBridge && typeof hostBridge.startHost === 'function')
+
+  /**
+   * 桥回的 JSON（状态或组操作响应）→ 对象。
+   * @param {string|Object} raw 原生返回的 JSON 字符串（或已经解析好的对象）
+   * @returns {Object|null} 解析不出来时给 null，调用方按「读不到状态」处理
+   */
+  var parseHostStatus = function (raw) {
+    if (raw && typeof raw === 'object') return raw
+    if (typeof raw !== 'string' || raw === '') return null
+    try {
+      var parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  /**
+   * 调一个「回 JSON 的桥方法」，并把结果解析成对象。
+   *
+   * 三个阶段都靠它：能力探测（浏览器里没有桥 → null）、参数透传（apply，省掉
+   * 每个方法的样板）、异常吞掉（桥方法抛异常在页面上是个没有上下文的 EvalError）。
+   *
+   * @param {string} name 桥方法名（__DS_BRIDGE__ 上的方法）
+   * @param {Array} [args] 传给桥方法的参数
+   * @returns {Object|null} 解析后的对象；桥不在、方法不在或解析失败都是 null
+   */
+  var callHostJson = function (name, args) {
+    if (!hostBridgeAvailable || typeof hostBridge[name] !== 'function') return null
+    try {
+      return parseHostStatus(hostBridge[name].apply(hostBridge, args || []))
+    } catch (e) {
+      return null
+    }
+  }
+
+  window.__dsHost = {
+    available: hostBridgeAvailable,
+
+    /**
+     * 打开数据主机。
+     * 注意：首次启动要在原生侧生成 RSA 2048 私钥（手机上 0.3–1 s），这一次调用会等它。
+     * @returns {Object|null} 启动后的状态；桥不在或失败时为 null（失败原因在 status.error）
+     */
+    start: function () {
+      if (!hostBridgeAvailable) return null
+      try {
+        return parseHostStatus(hostBridge.startHost())
+      } catch (e) {
+        return null
+      }
+    },
+
+    /**
+     * 关闭数据主机（端口随之释放）。
+     * @returns {Object|null} 关闭后的状态；桥不在时为 null
+     */
+    stop: function () {
+      if (!hostBridgeAvailable) return null
+      try {
+        return parseHostStatus(hostBridge.stopHost())
+      } catch (e) {
+        return null
+      }
+    },
+
+    /**
+     * 只读当前状态（不启不停），适合做轮询。
+     * @returns {Object|null} 状态；桥不在时为 null
+     */
+    status: function () {
+      if (!hostBridgeAvailable || typeof hostBridge.getHostStatus !== 'function') return null
+      try {
+        return parseHostStatus(hostBridge.getHostStatus())
+      } catch (e) {
+        return null
+      }
+    },
+
+    /**
+     * 改监听端口。运行中会顺带重启监听（SSLServerSocket 的端口构造时就定了）。
+     * @param {number} port 1024–65535
+     * @returns {Object|null} 状态；端口非法时 status.error 里带原因
+     */
+    setPort: function (port) {
+      return callHostJson('setHostPort', [port])
+    },
+
+    /**
+     * 设置主口令（空串 = 清除）。太短（<8 位）会原生拒掉，原因在 status.error。
+     * @param {string} token 口令明文
+     * @returns {Object|null} 状态；tokenRequired 反映新值
+     */
+    setMasterToken: function (token) {
+      return callHostJson('setHostMasterToken', [token])
+    },
+
+    /**
+     * 组信息（对外视图，与电脑版 GET /api/group 的 group 同形）。
+     * @returns {Object|null} {ok:true, group:{…}|null} 或 {ok:false, code, error}
+     */
+    group: function () {
+      return callHostJson('hostGroup')
+    },
+
+    /**
+     * 建组：本机作为第一台设备（canHost 固定 true）。
+     * @param {string} deviceId 本机设备 id（用设置里那份，保证与客户端身份一致）
+     * @param {string} deviceName 设备显示名
+     * @param {string} groupName 组名（可空）
+     * @returns {Object|null} {ok, group, deviceToken, invite, certFingerprint, pair} 或 {ok:false, code, error}
+     */
+    createGroup: function (deviceId, deviceName, groupName) {
+      return callHostJson('hostCreateGroup', [deviceId, deviceName, groupName])
+    },
+
+    /**
+     * 生成一次性配对码（10 分钟有效，一次性使用）。
+     * @returns {Object|null} {ok, invite:{code,expiresAt}, certFingerprint, pair} 或 {ok:false, code, error}
+     */
+    invite: function () {
+      return callHostJson('hostInvite')
+    },
+
+    /**
+     * 移除组里的设备（主机自己不能移除）。
+     * @param {string} deviceId 目标设备 id
+     * @returns {Object|null} {ok, group} 或 {ok:false, code, error}
+     */
+    revoke: function (deviceId) {
+      return callHostJson('hostRevoke', [deviceId])
+    },
+
+    /**
+     * 把本机页面的记录推进主机（阶段 4 方案 B：原生直接读写 SyncStore，幂等）。
+     *
+     * 参数是 JSON 字符串（跨 JNI 只传基本类型）：
+     *   {"records":[…],"includeState":true}
+     * 分批导入时除最后一批外传 includeState:false —— 能把「合并后的全量」省掉。
+     *
+     * @param {string} payload JSON 文本
+     * @returns {Object|null} {ok, accepted, rejected, collapsed, total, records?} 或 {ok:false, code, error}
+     */
+    importRecords: function (payload) {
+      return callHostJson('hostImportRecords', [String(payload === undefined ? '' : payload)])
+    },
+
+    /**
+     * 把主机里的全量记录（含墓碑）导给页面。
+     * @returns {Object|null} {ok, format, version, time, records, total} 或 {ok:false, code, error}
+     */
+    exportState: function () {
+      return callHostJson('hostExportState')
     },
   }
 

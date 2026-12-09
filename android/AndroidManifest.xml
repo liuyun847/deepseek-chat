@@ -11,7 +11,7 @@
     package="ds.app">
 
     <!--
-      只需要 INTERNET。导出走 Storage Access Framework（系统文件选择器），
+      联网只需要 INTERNET。导出走 Storage Access Framework（系统文件选择器），
       用户自己选位置；导入走 ACTION_GET_CONTENT 让用户挑文件。
       两条路都不需要任何存储权限，因此 API 28 及以下也不会遇到
       "权限已授予但仍 Permission denied" 的系统差异。
@@ -19,11 +19,34 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!--
+      手机当数据主机（阶段 3）：常驻前台服务。
+
+      FOREGROUND_SERVICE / FOREGROUND_SERVICE_DATA_SYNC
+        主机要在 App 退到后台、锁屏之后继续监听 8788，只有前台服务能拿到这个待遇。
+        Android 14（API 34）起前台服务必须声明类型，dataSync 是唯一对得上的类型
+        （「持续把本机数据同步给局域网里的其它设备」）；它对应的 FOREGROUND_SERVICE_DATA_SYNC
+        权限也是 34 才引入的普通权限，不声明会在 startForeground 时炸掉。
+
+      POST_NOTIFICATIONS（Android 13+ 是运行时权限）
+        常驻通知要靠它才显示得出来。拒绝不影响主机功能 —— 系统只是不画那条通知，
+        所以 MainActivity.requestNotificationPermission() 是「按需申请 + 拒绝只记日志」。
+
+      WAKE_LOCK
+        主机运行期间持一把 PARTIAL_WAKE_LOCK：锁屏后 CPU 才会继续调度 accept 线程，
+        否则「屏幕一黑就连不上」在真机上会变成常态。AndroidManifest 里声明的是普通权限，
+        不弹任何对话框。部分 ROM 的省电策略仍会掐网，那属于系统层策略（见 README 的真机说明）。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!--
       扫码配对要用 Camera2 预览。CAMERA 是 dangerous 权限，targetSdk 34 下必须运行时申请
       （ScanActivity.ensurePermissionThenOpen → requestPermissions，不用 AndroidX）。
 
-      这是本项目**唯一**一条会弹系统对话框的权限。拒绝也不影响其余功能：
-      扫码界面会降到「从图片选择」，设置页里还能直接粘贴配对串。
+      全项目只有两条会弹系统对话框的权限，这是其中一条（另一条是上面的 POST_NOTIFICATIONS）。
+      拒绝也不影响其余功能：扫码界面会降到「从图片选择」，设置页里还能直接粘贴配对串。
     -->
     <uses-permission android:name="android.permission.CAMERA" />
 
@@ -54,6 +77,23 @@
         android:hardwareAccelerated="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="false">
+
+        <!--
+          手机当数据主机的前台服务（阶段 3 ①）。
+
+          exported="false"：只有本应用能起它。
+          stopWithTask="false"：用户在最近任务里把 App 划掉时**不结束**这个 Service ——
+            这是「手机当数据主机」的核心语义（主机不能因为用户切了个界面就没了）。
+            停止只有两条合法路径：设置页的开关、通知上的「停止」按钮。
+          foregroundServiceType="dataSync"：Android 14 起前台服务必须声明类型；
+            代码里 startForeground 也会显式传同一个类型（见 HostService.startForegroundCompat），
+            两处不一致会在启动时直接抛异常，属于「越早炸越好」的那类错误。
+        -->
+        <service
+            android:name="ds.app.HostService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync" />
 
         <activity
             android:name="ds.app.MainActivity"

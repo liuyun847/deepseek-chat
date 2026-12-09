@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -26,9 +27,15 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import org.json.JSONObject;
+
+import ds.app.host.HostRuntime;
+import ds.app.host.HostServer;
+import ds.app.host.SelfSignedCert;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -120,15 +127,69 @@ public class MainActivity extends Activity {
     /** 单次导出的体积上限：base64 跨 JNI 传字符串，太大容易在低端机上 OOM。 */
     private static final int MAX_SAVE_BYTES = 48 * 1024 * 1024;
 
+    // ── 手机当数据主机（阶段 1 骨架 + 阶段 2 协议 + 阶段 3 前台服务）───────────
+    // 现状：自签 HTTPS 服务实现 /api/{health,state,sync} 与 /api/group/*，与电脑版
+    // sync-server 逐字段一致（对拍见 tools/host-sync-check.ps1）。阶段 3 起监听器由前台
+    // Service（ds.app.HostService）持有，因此语义变成「开关开着就一直跑」：退到后台、锁屏、
+    // 任务被划掉都继续，进程被系统杀掉后由 START_STICKY 重建并恢复监听。
+    // 本类只负责三件事：JS 桥 / adb 入口的开关、状态查询、以及把状态同步给 Service 的通知。
+    //
+    // 所有本机配置（端口、指纹、主口令、想不想开着、本机设备 id/令牌）都在 HostPrefs 里，
+    // 键名与阶段 1/2 一致，升级后沿用旧值。
+
+    /** 主机默认端口。与桌面 sync-server 的 7788 错开，免得同网段两套服务互相占位。 */
+    private static final int DEFAULT_HOST_PORT = HostServer.DEFAULT_PORT;
+
+    /** SharedPreferences 文件名（与 HostPrefs 同一份；这里只给同步证书指纹等既有的键用）。 */
+    private static final String PREFS = HostPrefs.PREFS;
+
+    /** 请求 POST_NOTIFICATIONS 的请求码（Android 13+ 才需要，拒绝也不影响主机功能）。 */
+    private static final int REQ_POST_NOTIFICATIONS = 1005;
+
     private boolean debugMode = DEBUG_DEFAULT;
 
     private WebView web;
 
     /**
-     * 同步服务证书的 SHA-256 指纹（小写十六进制、无冒号）。
-     * 由配对流程通过 __DS_BRIDGE__.setSyncTlsPin 写入；空串表示没有固定，HTTPS 一律拒绝。
+     * 同步服务证书的默认指纹（SHA-256 小写十六进制、无冒号），也就是**旧版唯一的那个槽**。
+     *
+     * 由配对流程/设置页通过 __DS_BRIDGE__.setSyncTlsPin 写入；空串表示没有固定。
+     * 阶段 4 起它是「按目标地址的映射」的兜底（见 {@link #syncTlsPins}）：
+     * 查不到对应 host:port 时仍用这一份，于是老版本落盘的单个 pin 升级后照样能用。
      */
     private String syncTlsPin = "";
+
+    /**
+     * 按目标地址分开的证书指纹：{@code "host:port" → 指纹}（阶段 4）。
+     *
+     * 为什么必须分开：一台手机可能同时是「给别人连的主机」和「连电脑 7788 的客户端」，
+     * 还可能是「加入了另一台手机的主机」——几个目标的证书各不相同。只有一个槽时，
+     * 谁后固定谁赢，另一条链路就会在 TLS 层被 cancel（表现为「昨天能同步，今天连不上」）。
+     *
+     * 键的规范与页面侧一致（src/services/sync/tls.ts 的 pinKeyFromServer）：主机名小写、
+     * 去掉 IPv6 的方括号、省略端口按 443 补。落盘在 SharedPreferences 的
+     * "sync_tls_pins"（一个 JSON 对象），进程重启后仍然有效。
+     */
+    private final Map<String, String> syncTlsPins = new HashMap<String, String>();
+
+    /** 多 pin 映射的落盘键（与旧的单槽 "sync_tls_pin" 并存，见 syncTlsPins）。 */
+    private static final String PREFS_PINS = "sync_tls_pins";
+
+    /**
+     * 主机端口：onCreate 从 HostPrefs 读回，可被 intent extra hostPort 覆盖。
+     *
+     * 实例本身不在这里 —— 它归 HostRuntime 所有（Activity 销毁不该带走监听），见 hostStart()。
+     */
+    private int hostPort = DEFAULT_HOST_PORT;
+
+    /**
+     * 前台可见的主机开关按钮。
+     *
+     * 只有 intent extra hostPanel=true 时才创建。阶段 3 起正式入口是设置页的「手机主机」面板
+     * （`src/components/settings/HostSettings.tsx`），这枚按钮=验收脚本与调试用的旁路，
+     * 不加 extra 就完全不存在，普通用户看不到。
+     */
+    private Button hostPanelButton;
 
     /**
      * 取 SslError 里那张证书的 DER 编码。
@@ -213,6 +274,137 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ── 按目标地址分别固定证书指纹（阶段 4）────────────────────────────────
+    //
+    // 规则（与页面侧 src/services/sync/tls.ts 的 pinKeyFromServer 逐条一致）：
+    //   键 = 主机名小写 + ":" + 端口（省略端口按 443）；IPv6 去掉方括号。
+    //   取值 = 该键那一格；没有这一格 → 回落到旧的单槽 syncTlsPin；两者都没有 → 拒绝。
+    //
+    // 为什么回落到单槽：老版本只存了一个键 "sync_tls_pin"，升级后不能要求用户重新配对，
+    // 于是把它当成「默认指纹」—— 只要那个地址没单独固定过，就仍用这一份。
+
+    /**
+     * 把 URL 收敛成 pin 映射的键。
+     *
+     * @param url 形如 https://192.168.1.7:8788/api/state（也可以是裸 host:port）
+     * @return {@code "host:port"}；解析不出主机名时空串
+     */
+    private static String pinKey(String url) {
+        if (url == null) return "";
+        String text = url.trim().toLowerCase(java.util.Locale.ROOT);
+        int scheme = text.indexOf("://");
+        if (scheme >= 0) text = text.substring(scheme + 3);
+        int end = text.length();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                end = i;
+                break;
+            }
+        }
+        text = text.substring(0, end);
+        // 剥掉 userinfo：挡住 http://127.0.0.1:80@evil.example 这类混淆写法
+        int at = text.lastIndexOf('@');
+        if (at >= 0) text = text.substring(at + 1);
+        String host;
+        String port = "443";
+        if (text.startsWith("[")) {
+            int close = text.indexOf(']');
+            if (close <= 0) return "";
+            host = text.substring(1, close);
+            String rest = text.substring(close + 1);
+            if (rest.startsWith(":") && rest.length() > 1) port = rest.substring(1);
+        } else {
+            int colon = text.lastIndexOf(':');
+            if (colon >= 0) {
+                host = text.substring(0, colon);
+                port = text.substring(colon + 1);
+            } else {
+                host = text;
+            }
+        }
+        if (host.isEmpty() || port.isEmpty()) return "";
+        return host + ":" + port;
+    }
+
+    /**
+     * 这个地址该用哪个指纹：先看 per-host 表，再回落到旧的单槽。
+     *
+     * @param url 目标地址（WebView 给的 SslError#getUrl）
+     * @return 规范指纹；两边都没有时空串（调用方按「不匹配」处理）
+     */
+    private String pinForUrl(String url) {
+        String key = pinKey(url);
+        if (!key.isEmpty()) {
+            String pinned = syncTlsPins.get(key);
+            if (pinned != null && !pinned.isEmpty()) return pinned;
+        }
+        return syncTlsPin == null ? "" : syncTlsPin;
+    }
+
+    /**
+     * 把任意写法收敛成规范指纹。
+     *
+     * @param fingerprint 可能带冒号/空格/大写
+     * @return 64 位小写十六进制；不合法时空串
+     */
+    private static String normalizeFingerprint(String fingerprint) {
+        String normalized = fingerprint == null
+                ? ""
+                : fingerprint.replace(":", "").replace(" ", "").trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.matches("[0-9a-f]{64}") ? normalized : "";
+    }
+
+    /** 日志里只打前 16 位：完整指纹又长又没用（要全的看设置页那一栏） */
+    private static String shortFingerprint(String fingerprint) {
+        if (fingerprint == null || fingerprint.isEmpty()) return "(空)";
+        return fingerprint.length() > 16 ? fingerprint.substring(0, 16) + "…" : fingerprint;
+    }
+
+    /**
+     * 从 SharedPreferences 读回 per-host 的 pin 表（坏值一律丢掉，不影响启动）。
+     *
+     * @sideeffect 覆盖 {@link #syncTlsPins}
+     */
+    private void readSyncTlsPins() {
+        syncTlsPins.clear();
+        String raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREFS_PINS, "");
+        if (raw == null || raw.trim().isEmpty()) return;
+        try {
+            JSONObject stored = new JSONObject(raw);
+            java.util.Iterator<String> keys = stored.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                String value = normalizeFingerprint(stored.optString(key, ""));
+                if (!key.isEmpty() && !value.isEmpty()) syncTlsPins.put(key, value);
+            }
+        } catch (Exception broken) {
+            bridgeLog("per-host 证书指纹读不出来，按空表处理：" + broken);
+        }
+    }
+
+    /**
+     * 把 per-host 的 pin 表写回 SharedPreferences。
+     *
+     * @sideeffect 写磁盘（apply）
+     */
+    private void persistSyncTlsPins() {
+        JSONObject stored = new JSONObject();
+        try {
+            for (Map.Entry<String, String> entry : syncTlsPins.entrySet()) {
+                stored.put(entry.getKey(), entry.getValue());
+            }
+        } catch (Exception failure) {
+            // JSONObject.put 只声明 JSONException，键值都是非 null 字符串，实际到不了这里
+            bridgeLog("per-host 证书指纹序列化失败：" + failure);
+            return;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(PREFS_PINS, stored.toString())
+                .apply();
+    }
+
     /** 待落盘的内容（用户还在系统文件选择器里挑位置时暂存）。 */
     private volatile byte[] pendingBytes = null;
     private volatile String pendingName = "";
@@ -238,11 +430,28 @@ public class MainActivity extends Activity {
         //   adb shell am start -n ds.app/.MainActivity --ez debug true
         // 打开后 WebView 可用 chrome://inspect 调试，JS 控制台也会转到 logcat（tag: DSApp）
         debugMode = getIntent() != null && getIntent().getBooleanExtra("debug", DEBUG_DEFAULT);
-        syncTlsPin = getSharedPreferences("dsapp", MODE_PRIVATE).getString("sync_tls_pin", "");
+        syncTlsPin = getSharedPreferences(PREFS, MODE_PRIVATE).getString("sync_tls_pin", "");
+        readSyncTlsPins();
+
+        // 手机当数据主机：端口读上次的值，开关由 intent extra 驱动（验收脚本与调试用；
+        // 正式入口是设置页「手机主机」）。两条命令：
+        //   adb shell am start -n ds.app/.MainActivity --ez host true --ez hostPanel true
+        //   adb shell am start -n ds.app/.MainActivity --ez host true --ez hostPort 8789
+        hostPort = HostPrefs.port(this);
+        Intent launch = getIntent();
+        int portArg = launch != null ? launch.getIntExtra("hostPort", 0) : 0;
+        if (portArg >= 1024 && portArg <= 65535) hostPort = portArg;
+        boolean hostOnLaunch = launch != null && launch.getBooleanExtra("host", false);
+        boolean showHostPanel = launch != null && launch.getBooleanExtra("hostPanel", false);
 
         web = new WebView(this);
-        setContentView(web, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (showHostPanel) {
+            setContentView(wrapWithHostPanel(web), new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            setContentView(web, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -278,12 +487,16 @@ public class MainActivity extends Activity {
              * 自签证书固定：只有指纹与配对时记录的一致才放行。
              *
              * 不能用「用户点继续」的通用 SSL 错误弹窗：那等于放弃校验。
-             * 指纹在配对时由页面通过 __DS_BRIDGE__.setSyncTlsPin 写入，
+             * 指纹在配对时由页面通过 __DS_BRIDGE__.setSyncTlsPinFor(地址, 指纹) 写入，
              * 没有指纹时直接取消（不允许 TOFU）。
+             *
+             * 阶段 4 起按目标地址取指纹（{@link #pinForUrl}）：先查 host:port 那一格，
+             * 查不到才回落到旧的单槽 —— 于是「同时当主机 + 连电脑」两条链路各用各的 pin。
              */
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                if (!syncTlsPin.isEmpty()) {
+                String pinned = pinForUrl(error.getUrl());
+                if (!pinned.isEmpty()) {
                     try {
                         byte[] encoded = certificateBytes(error.getCertificate());
                         if (encoded != null) {
@@ -292,16 +505,20 @@ public class MainActivity extends Activity {
                             for (byte b : digest) {
                                 hex.append(String.format("%02x", b));
                             }
-                            if (syncTlsPin.equals(hex.toString())) {
+                            if (pinned.equals(hex.toString())) {
                                 handler.proceed();
                                 return;
                             }
+                            bridgeLog("证书指纹不匹配（" + pinKey(error.getUrl()) + "）：期望 "
+                                    + shortFingerprint(pinned) + "，实际 " + shortFingerprint(hex.toString()));
                         } else {
                             bridgeLog("取不到证书内容，按不匹配处理");
                         }
                     } catch (Exception e) {
                         bridgeLog("校验同步证书失败：" + e);
                     }
+                } else {
+                    bridgeLog("没有为该地址固定过证书指纹：" + pinKey(error.getUrl()) + "（不允许 TOFU，已取消）");
                 }
                 handler.cancel();
             }
@@ -417,6 +634,17 @@ public class MainActivity extends Activity {
 
         applyBarColors(isNight());
         web.loadUrl(START_URL);
+
+        // 主机必须等 setContentView 之后再起（开关按钮要更新文案）；
+        // 密钥生成 + 绑端口不能占 UI 线程（首次 0.3–1 s），所以丢给 worker。
+        if (showHostPanel) updateHostPanel();
+        if (hostOnLaunch) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    startHostFromUi();
+                }
+            }, "ds-host-boot").start();
+        }
     }
 
     // ── assets 供给 ─────────────────────────────────────────────────────────
@@ -681,7 +909,7 @@ public class MainActivity extends Activity {
                 return;
             }
             syncTlsPin = normalized;
-            getSharedPreferences("dsapp", MODE_PRIVATE)
+            getSharedPreferences(PREFS, MODE_PRIVATE)
                     .edit()
                     .putString("sync_tls_pin", normalized)
                     .apply();
@@ -691,6 +919,234 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getSyncTlsPin() {
             return syncTlsPin;
+        }
+
+        /**
+         * 按目标地址固定证书指纹（阶段 4 的多 pin 槽）。
+         *
+         * 调用链：设置页 → shell.js 的 window.__dsSync.setTlsPinFor(地址, 指纹)
+         * → 这里。地址按 host:port 归一（省略端口按 443），与 getSyncTlsPinFor、
+         * onReceivedSslError 用同一套规则。
+         *
+         * 为什么键里要带端口：同一台机器上的不同端口是不同的证书（本机 8788 与电脑
+         * 7788 就常在同一网段的两个 IP 上，但端口也可能一样、IP 不同），
+         * 只按主机名存会在「同一台电脑换了端口」时误放行。
+         *
+         * @param url         目标地址（https://host:port/… 或裸 host:port）
+         * @param fingerprint 指纹，任意写法；空串 = 清掉这一格
+         * @return true = 已写入；false = 地址解析不出来或指纹格式不对
+         */
+        @JavascriptInterface
+        public boolean setSyncTlsPinFor(String url, String fingerprint) {
+            String key = pinKey(url);
+            if (key.isEmpty()) {
+                bridgeLog("忽略无法解析的证书固定地址：" + url);
+                return false;
+            }
+            boolean clearing = fingerprint == null || fingerprint.trim().isEmpty();
+            if (clearing) {
+                syncTlsPins.remove(key);
+                persistSyncTlsPins();
+                bridgeLog("已清除 " + key + " 的证书指纹");
+                return true;
+            }
+            String normalized = normalizeFingerprint(fingerprint);
+            if (normalized.isEmpty()) {
+                bridgeLog("忽略非法证书指纹（" + key + "）：" + fingerprint);
+                return false;
+            }
+            syncTlsPins.put(key, normalized);
+            persistSyncTlsPins();
+            bridgeLog("已固定 " + key + " 的证书指纹 " + shortFingerprint(normalized));
+            return true;
+        }
+
+        /**
+         * 读某个地址固定过的指纹（不回落到旧的单槽 —— 那个由 getSyncTlsPin 给）。
+         *
+         * @param url 目标地址
+         * @return 规范指纹；没固定过时空串
+         */
+        @JavascriptInterface
+        public String getSyncTlsPinFor(String url) {
+            String key = pinKey(url);
+            if (key.isEmpty()) return "";
+            String pinned = syncTlsPins.get(key);
+            return pinned == null ? "" : pinned;
+        }
+
+        // ── 手机当数据主机（阶段 3）────────────────────────────────────────
+        //
+        // 页面侧包装见 android/shell/shell.js 的 window.__dsHost，设置页那一层是
+        // src/services/sync/phoneHost.ts。所有方法都返回 JSON **字符串**（状态或组响应），
+        // 失败也返回 JSON，不抛异常 —— 桥方法抛异常在页面上表现为一个没有上下文的 EvalError。
+        // 字段定义的唯一出处是 HostServer.Status#toJson 与各 HTTP 端点的响应体。
+
+        /**
+         * 打开数据主机（自签 HTTPS，仅 /api/health）。
+         *
+         * 同步阻塞到「已起来或已失败」为止；首次启动含 RSA 2048 密钥生成（0.3–1 s），
+         * 之后从 SharedPreferences 目录里读回同一张证书，几乎瞬时。
+         * 端口来自 intent extra hostPort 或上次落盘的值，默认 8788。
+         *
+         * @return 状态 JSON，例如 {"running":true,"port":8788,"certFingerprint":"…"}
+         */
+        @JavascriptInterface
+        public String startHost() {
+            return MainActivity.this.startHost();
+        }
+
+        /**
+         * 关闭数据主机（端口随之释放）。
+         *
+         * @return 状态 JSON，running 应为 false
+         */
+        @JavascriptInterface
+        public String stopHost() {
+            return MainActivity.this.stopHost();
+        }
+
+        /**
+         * 读状态，不改变任何东西。页面轮询用这个，不要靠 startHost 的返回值反复调。
+         *
+         * @return 状态 JSON
+         */
+        @JavascriptInterface
+        public String getHostStatus() {
+            return MainActivity.this.getHostStatus();
+        }
+
+        /**
+         * 设置数据主机的主口令（设置页「主口令」那一栏）。
+         *
+         * 立即生效：鉴权与 health 的 tokenRequired 都是每个请求现读这个值（见 HostServer#setMasterToken）。
+         * 空串 = 清除。会去掉首尾空白；太短（&lt;8）被拒 —— 拒绝时返回的状态里 error 带原因，
+         * 页面据此提示，而不是「点了保存什么都没发生」。
+         *
+         * @param token 口令明文；空串表示清除
+         * @return 状态 JSON（与 getHostStatus 同形，tokenRequired 反映新值）
+         */
+        @JavascriptInterface
+        public String setHostMasterToken(String token) {
+            String value = token == null ? "" : token.trim();
+            if (!value.isEmpty() && value.length() < 8) {
+                HostServer.Status rejected = hostStatusSnapshot();
+                rejected.error = "主口令至少 8 位";
+                bridgeLog("[host] 忽略过短的主口令（至少 8 位）");
+                return rejected.toJson();
+            }
+            HostPrefs.setMasterToken(MainActivity.this, value);
+            HostRuntime.setMasterToken(value);
+            HostService.refreshNotification(MainActivity.this);
+            bridgeLog(value.isEmpty() ? "[host] 已清除主口令" : "[host] 已设置主口令（长度 " + value.length() + "）");
+            return getHostStatus();
+        }
+
+        /**
+         * 改监听端口（设置页「端口」那一栏）。运行中会顺带重启监听。
+         *
+         * @param port 新端口（1024–65535）；非法时返回当前状态并在 error 里给原因
+         * @return 状态 JSON
+         */
+        @JavascriptInterface
+        public String setHostPort(int port) {
+            return MainActivity.this.setHostPort(port);
+        }
+
+        /**
+         * 当前组信息（设置页「同步组」那一栏）。
+         *
+         * @return {"ok":true,"group":{…}|null} 或 {"ok":false,"code":…,"error":…}
+         */
+        @JavascriptInterface
+        public String hostGroup() {
+            return HostRuntime.groupJson();
+        }
+
+        /**
+         * 建组：本机作为第一台设备（canHost 固定 true），返回体与 POST /api/group/create 同形。
+         *
+         * 成功后把本机设备 id 与令牌落 SharedPreferences：设备 id 让界面重复建组时身份不变，
+         * 令牌只签发一次（group.json 里只存 hash），丢了就再也拿不回来。
+         *
+         * @param deviceId   本机设备 id（页面传设置里那份，与客户端身份保持一致）
+         * @param deviceName 设备显示名
+         * @param groupName  组名（可空）
+         * @return 与 POST /api/group/create 同形的 JSON；失败带 code
+         */
+        @JavascriptInterface
+        public String hostCreateGroup(String deviceId, String deviceName, String groupName) {
+            String json = HostRuntime.createGroupJson(deviceId, deviceName, groupName);
+            try {
+                JSONObject result = new JSONObject(json);
+                if (result.optBoolean("ok", false)) {
+                    HostPrefs.setDeviceId(MainActivity.this, deviceId == null ? "" : deviceId.trim());
+                    String token = result.optString("deviceToken", "");
+                    if (!token.isEmpty()) HostPrefs.setDeviceToken(MainActivity.this, token);
+                    HostService.refreshNotification(MainActivity.this);
+                }
+            } catch (Exception parseFailure) {
+                bridgeLog("[host] 建组响应解析失败：" + parseFailure);
+            }
+            return json;
+        }
+
+        /**
+         * 生成一次性配对码（10 分钟有效），返回体与 POST /api/group/invite 同形。
+         *
+         * @return {"ok":true,"invite":{code,expiresAt},"certFingerprint":…,"pair":{…}} 或失败 JSON
+         */
+        @JavascriptInterface
+        public String hostInvite() {
+            return HostRuntime.inviteJson();
+        }
+
+        /**
+         * 移除组里的设备（主机自己不能移除）。
+         *
+         * @param deviceId 目标设备 id
+         * @return {"ok":true,"group":{…}} 或失败 JSON
+         */
+        @JavascriptInterface
+        public String hostRevoke(String deviceId) {
+            return HostRuntime.revokeJson(deviceId);
+        }
+
+        // ── 本机数据 ↔ 本机主机（阶段 4 方案 B）────────────────────────────
+        //
+        // 为什么在桥上做而不是让页面当自己主机的客户端：那要把设备令牌送进 JS、还会把
+        // 证书 pin 钉成自己那张（本机就不能再连电脑 7788）。方案 B 只多两个显式动作，
+        // 数据在原生侧直接读写 SyncStore（merge 规则与 /api/sync 同一套）。
+        //
+        // 去重：主机按 kind:id 主键 + LWW（updatedAt/device）合并，同一批记录推第二次
+        // 全部落在 rejected 里，不产生重复；墓碑是普通记录，因此删除也能双向传递。
+        // 这两个方法**不碰 TLS、不要令牌**：能调到桥的代码本来就在本机页面里。
+
+        /**
+         * 把页面 IndexedDB 里的记录推进主机（逐条 LWW 合并，幂等）。
+         *
+         * 参数是 JSON 字符串（跨 JNI 只传基本类型）：
+         * {@code {"records":[…],"includeState":true}}。分批导入时除最后一批外传
+         * {@code includeState:false}，可以把「合并后的全量」省掉，少传一大段。
+         *
+         * @param payload JSON 文本
+         * @return 与 POST /api/host/import 同形的 JSON；
+         *         主机没开时 {"ok":false,"code":"not_running",…}
+         */
+        @JavascriptInterface
+        public String hostImportRecords(String payload) {
+            return HostRuntime.importRecordsJson(payload);
+        }
+
+        /**
+         * 把主机里的全量记录（含墓碑）导给页面。
+         *
+         * @return 与 GET /api/host/export（以及 GET /api/state）同形的 JSON；
+         *         主机没开时 {"ok":false,"code":"not_running",…}
+         */
+        @JavascriptInterface
+        public String hostExportState() {
+            return HostRuntime.exportStateJson();
         }
 
         /**
@@ -999,6 +1455,322 @@ public class MainActivity extends Activity {
         return n;
     }
 
+    // ── 手机当数据主机（阶段 3：前台 Service）────────────────────────────────
+    //
+    // 三个公开方法（startHost / stopHost / getHostStatus）同时被三处调用：
+    //   1. WebView 的 JS 桥（window.__DS_BRIDGE__）→ shell.js 的 window.__dsHost →
+    //      设置页「手机主机」面板（阶段 3 ② 的正式入口）；
+    //   2. adb：intent extra host=true|hostPort=… ，见 onCreate 与 onNewIntent（验收脚本用）；
+    //   3. 调试悬浮按钮（intent extra hostPanel=true）。
+    // 三处返回同一份 JSON（HostServer.Status#toJson），字段见那个类。
+    //
+    // 阶段 3 起监听器不再挂在本类上：实例由 HostRuntime 持有、生命周期由 HostService（前台
+    // Service + 常驻通知）负责。所以 Activity 销毁不会带走主机，划掉任务也不会
+    // （manifest 的 stopWithTask=false + START_STICKY 的系统重启）。
+
+    /**
+     * 把 WebView 包进一个带「主机开关」按钮的容器（只有 intent extra hostPanel=true 时才用）。
+     *
+     * 为什么还留着它：设置页要走 WebView 与桥，一旦前端打不出来就没法验原生；
+     * 这枚按钮直接调本类的开关，是原生的最后一条独立通路（验收脚本就用它）。
+     * 按钮压在页面顶栏之上，只在这个调试开关打开时存在，普通用户看不到它。
+     *
+     * @param content WebView
+     * @return 带按钮的根容器
+     */
+    private View wrapWithHostPanel(WebView content) {
+        FrameLayout root = new FrameLayout(this);
+        root.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        Button button = new Button(this);
+        button.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleHostFromPanel();
+            }
+        });
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        params.topMargin = dp(40);
+        root.addView(button, params);
+        hostPanelButton = button;
+        return root;
+    }
+
+    /**
+     * 把按钮文案刷成当前状态。没开面板（按钮不存在）时什么也不做。
+     *
+     * @sideeffect 切回 UI 线程设置按钮文本
+     */
+    private void updateHostPanel() {
+        final Button button = hostPanelButton;
+        if (button == null) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                HostServer.Status status = hostStatusSnapshot();
+                button.setText(status.running
+                        ? ("数据主机：开 :" + status.port + "（点此关闭）")
+                        : "数据主机：关（点此开启）");
+            }
+        });
+    }
+
+    /** @param value dp 数 @return 对应像素（四舍五入，避免 0） */
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /**
+     * 面板按钮的点击处理：开/关切换。
+     *
+     * @sideeffect 在 worker 线程里启停服务（首次启动要生成 RSA 私钥，不能占 UI 线程）
+     */
+    private void toggleHostFromPanel() {
+        final boolean running = hostStatusSnapshot().running;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                if (running) {
+                    stopHostFromUi();
+                } else {
+                    startHostFromUi();
+                }
+            }
+        }, "ds-host-toggle").start();
+    }
+
+    /**
+     * 打开主机并给用户一句结论（Toast）。供面板与 intent 两条入口用。
+     *
+     * @sideeffect 启动监听、写 SharedPreferences、弹 Toast
+     */
+    private void startHostFromUi() {
+        // Android 13+ 才需要通知权限；拒绝也照常启动，只是系统不画常驻通知（降级而非失败）
+        requestNotificationPermission();
+        toastUi(hostSummary(hostStart()));
+        updateHostPanel();
+    }
+
+    /**
+     * 关闭主机并给用户一句结论。
+     *
+     * @sideeffect 关闭监听、弹 Toast
+     */
+    private void stopHostFromUi() {
+        hostStop();
+        toastUi("数据主机已停止");
+        updateHostPanel();
+    }
+
+    /**
+     * 状态 → 一句人话（Toast 用）。失败时把原因原样带出来，不吞。
+     *
+     * @param status 状态快照
+     * @return 单行/两行文本
+     */
+    private String hostSummary(HostServer.Status status) {
+        if (!status.running) {
+            String error = status.error;
+            return error == null || error.isEmpty() ? "数据主机未运行" : ("主机启动失败：" + error);
+        }
+        String fingerprint = status.certFingerprint == null ? "" : status.certFingerprint;
+        String shortFingerprint = fingerprint.length() > 16 ? fingerprint.substring(0, 16) + "…" : fingerprint;
+        String group = status.groupId == null || status.groupId.isEmpty()
+                ? "未入组（只能本机引导建组）"
+                : ("已入组 " + status.groupDevices + " 台，epoch " + status.groupEpoch);
+        return "数据主机已启动：https://" + firstLanIp() + ":" + status.port
+                + "\n证书指纹 " + shortFingerprint
+                + "\n" + group;
+    }
+
+    /**
+     * 本机第一个非回环 IPv4（只用于提示文案里的地址；拿不到就用 127.0.0.1）。
+     *
+     * @return IP 文本
+     */
+    private static String firstLanIp() {
+        java.util.List<String> ips = SelfSignedCert.localIpv4Addresses();
+        return ips.isEmpty() ? "127.0.0.1" : ips.get(0);
+    }
+
+    /**
+     * 真正启动主机（同步、可阻塞）。首次调用会生成证书与私钥并落盘。
+     *
+     * 调用方必须在后台线程调用；返回值永远是状态快照，失败不抛异常
+     * （原因在 status.error 里，例如「端口 8788 已被占用」）。
+     *
+     * @return 启动后的状态
+     * @sideeffect 起监听线程、把端口与指纹写进 SharedPreferences
+     */
+    private HostServer.Status hostStart() {
+        String previous = HostPrefs.fingerprint(this);
+        // 实例归 HostRuntime；它负责「端口变了就重建」「启动失败不抛异常」
+        HostServer.Status status = HostRuntime.start(HostPrefs.hostDir(this), hostPort,
+                HostPrefs.masterToken(this), HostPrefs.localToken(this), new HostServer.Log() {
+                    @Override
+                    public void line(String line) {
+                        bridgeLog("[host] " + line);
+                    }
+                });
+        HostPrefs.persistStatus(this, status);
+        if (status.running) {
+            // 「想开着」落盘：系统杀掉进程后 START_STICKY 重建 Service 时靠它决定要不要恢复监听
+            HostPrefs.setEnabled(this, true);
+            // 前台 Service 接管生命周期（通知 + WakeLock + 系统重启后的恢复）
+            HostService.ensureStarted(this, status.port);
+            // 「已启动 + 指纹 + 监听地址 + 严格模式 + 组状态」由 HostServer 的 logger 打一行，
+            // 这里只报 Activity 这一层独有的信息：证书被重建会把已配对设备全部挡在门外，
+            // 必须让上层知道，而不是静默变成「连不上的玄学问题」。
+            if (!previous.isEmpty() && !previous.equals(status.certFingerprint)) {
+                bridgeLog("[host] 证书指纹变了：" + previous + " -> " + status.certFingerprint);
+            }
+        } else {
+            bridgeLog("[host] 启动失败：" + status.error);
+        }
+        return status;
+    }
+
+    /**
+     * 真正停止主机（幂等，不抛异常）。
+     *
+     * 顺序很重要：先把「用户不想开了」落盘，再停监听，最后结束前台 Service ——
+     * 反过来的话，Service 的 onDestroy 可能在标记还没写下去之前就被触发，
+     * 看起来像「刚关掉又被自己恢复起来了」。
+     *
+     * @return 停止后的状态
+     * @sideeffect 关闭监听 socket 与工作线程、结束前台 Service（通知随之消失）
+     */
+    private HostServer.Status hostStop() {
+        HostPrefs.setEnabled(this, false);
+        HostServer.Status status = HostRuntime.stop();
+        HostService.requestStop(this);
+        hostPort = HostPrefs.port(this);
+        return status != null ? status : HostServer.Status.stopped(hostPort, HostPrefs.fingerprint(this));
+    }
+
+    /**
+     * 当前状态。没启动过也要给得出一份（端口与上次的指纹来自 HostPrefs），
+     * 否则开关关闭时界面无从显示「上次用的是哪个端口、哪张证书」。
+     *
+     * @return 状态快照
+     */
+    private HostServer.Status hostStatusSnapshot() {
+        HostServer.Status status = HostRuntime.snapshot();
+        if (status != null) return status;
+        return HostServer.Status.stopped(hostPort, HostPrefs.fingerprint(this));
+    }
+
+    /**
+     * 改监听端口（设置页「端口」）。
+     *
+     * 端口不属于「主机是否运行」的一部分：关着的时候改端口只落盘，开着的时候顺带重启监听
+     * （因为 SSLServerSocket 的端口是构造时定的，改不了）。重启失败（比如新端口被占）
+     * 时，落盘值已经是新端口，状态里的 error 说明原因 —— 界面据此提示，不用猜。
+     *
+     * @param port 新端口（1024–65535）
+     * @return 状态 JSON
+     */
+    public String setHostPort(int port) {
+        if (port < 1024 || port > 65535) {
+            HostServer.Status rejected = hostStatusSnapshot();
+            rejected.error = "端口要在 1024–65535 之间";
+            return rejected.toJson();
+        }
+        boolean wasRunning = hostStatusSnapshot().running;
+        hostPort = port;
+        HostPrefs.setPort(this, port);
+        if (!wasRunning) {
+            updateHostPanel();
+            return HostServer.Status.stopped(port, HostPrefs.fingerprint(this)).toJson();
+        }
+        HostServer.Status status = hostStart();
+        updateHostPanel();
+        return status.toJson();
+    }
+
+    /**
+     * Android 13+ 按需申请 POST_NOTIFICATIONS。
+     *
+     * 必须回 UI 线程：requestPermissions 只能在拥有视图的线程调，而调用方可能是
+     * WebView 的桥线程或 adb 起的 worker。已经授权 / 平台不需要时静默返回。
+     *
+     * @sideeffect 可能弹出系统权限对话框（拒绝不影响主机功能，只是没有常驻通知）
+     */
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return;
+                }
+                try {
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                            REQ_POST_NOTIFICATIONS);
+                } catch (Exception failure) {
+                    bridgeLog("申请通知权限失败：" + failure);
+                }
+            }
+        });
+    }
+
+    /**
+     * 通知权限的申请结果。
+     *
+     * 被拒绝不是错误：前台服务照常运行，只是系统不画那条常驻通知（Android 13+ 的既定行为）。
+     * 这一条必须写进日志，否则「通知没出现」会被误判成服务没起来。
+     */
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != REQ_POST_NOTIFICATIONS) return;
+        boolean granted = results != null && results.length > 0
+                && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        bridgeLog(granted ? "通知权限已授予" : "通知权限被拒绝：主机照常运行，但系统不会显示常驻通知");
+        if (granted) {
+            // 权限到位后补画一次：Service 的 startForeground 可能早于用户点「允许」
+            HostService.refreshNotification(this);
+        }
+    }
+
+    /**
+     * 打开数据主机，返回最新状态 JSON（JS 桥 / adb 用）。
+     *
+     * 同步阻塞：首次要生成 RSA 2048（手机上 0.3–1 s）。@JavascriptInterface 的调用跑在
+     * WebView 的桥线程上，不占 UI 线程，所以这里不另开线程 —— 让调用方拿到「已启动」的
+     * 确定结果，比拿到一个「正在启动」再轮询更好用。
+     *
+     * @return HostServer.Status 的 JSON
+     */
+    public String startHost() {
+        requestNotificationPermission();
+        HostServer.Status status = hostStart();
+        updateHostPanel();
+        return status.toJson();
+    }
+
+    /**
+     * 关闭数据主机，返回最新状态 JSON。
+     *
+     * @return HostServer.Status 的 JSON
+     */
+    public String stopHost() {
+        HostServer.Status status = hostStop();
+        updateHostPanel();
+        return status.toJson();
+    }
+
+    /**
+     * 读当前状态（不启动、不停止），返回 JSON。
+     *
+     * @return HostServer.Status 的 JSON
+     */
+    public String getHostStatus() {
+        return hostStatusSnapshot().toJson();
+    }
+
     // ── 生命周期、返回键与配色 ───────────────────────────────────────────────
 
     /**
@@ -1088,6 +1860,41 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    /**
+     * 应用已经在跑时又收到一次启动 intent（launchMode=singleTop 不会重建 Activity）。
+     *
+     * 为什么必须有：开机/验收（阶段 1 起的同一套）都靠
+     * `adb shell am start -n ds.app/.MainActivity --ez host true` 驱动，
+     * 而这个 extra 只有走 onCreate 才会被读到 —— 应用已在前台时那条命令会变成空操作，
+     * 表现为「脚本说启动了，实际没启动」。这里把同一套解析再做一次。
+     *
+     * 只认 host / hostPort 两个 extra；hostPanel 只在首次创建时才有意义（控件已经建好或没建），
+     * 运行中打开它只记一条日志，不做热插入 —— 半路往视图树里塞按钮不值得。
+     *
+     * @param intent 新的启动 intent
+     */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent == null) return;
+        setIntent(intent);
+        int portArg = intent.getIntExtra("hostPort", 0);
+        if (portArg >= 1024 && portArg <= 65535) hostPort = portArg;
+        if (intent.getBooleanExtra("hostPanel", false) && hostPanelButton == null) {
+            bridgeLog("[host] hostPanel 只在应用首次创建时生效，要看到开关请重启应用");
+        }
+        if (intent.getBooleanExtra("host", false)) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    startHostFromUi();
+                }
+            }, "ds-host-intent").start();
+        }
+        if (intent.getBooleanExtra("host", false) || intent.getBooleanExtra("hostPanel", false)) {
+            requestNotificationPermission();
+        }
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
@@ -1097,6 +1904,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // 阶段 3 起**不在这里停主机**：监听器归前台 Service（HostService）所有，
+        // Activity 只是一个界面。用户按返回键退出、任务被划掉，主机都继续跑 ——
+        // 要停止请看设置页的开关或通知上的「停止」按钮。
         uiHandler.removeCallbacks(backTimeout);
         backPending = false;
         pendingBytes = null;

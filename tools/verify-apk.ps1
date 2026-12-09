@@ -159,9 +159,20 @@ Test-Ok ($badging -match "targetSdkVersion:'34'") 'targetSdk 34'
 Test-Ok ($badging -match 'android\.permission\.INTERNET') '已声明 INTERNET 权限'
 $permCount = ([regex]::Matches($badging, 'uses-permission:')).Count
 # 扫码配对要 Camera2 预览：CAMERA 是 dangerous 权限（targetSdk 34 必须运行时申请，
-# 见 ScanActivity.ensurePermissionThenOpen）。它是本项目唯一会弹系统对话框的权限。
+# 见 ScanActivity.ensurePermissionThenOpen）。
 Test-Ok ($badging -match 'android\.permission\.CAMERA') '已声明 CAMERA 权限（扫码）'
-Test-Ok ($permCount -eq 2) "权限正好 2 条：INTERNET + CAMERA（实际 $permCount 条）"
+# 阶段 3 起又多出 4 条，都是「手机当数据主机」的前台服务要用的，一条都不能少：
+#   FOREGROUND_SERVICE              前台服务本身
+#   FOREGROUND_SERVICE_DATA_SYNC    Android 14 起 dataSync 类型必需（否则 startForeground 抛异常）
+#   POST_NOTIFICATIONS              Android 13+ 的常驻通知（运行时申请，拒绝只是没有通知）
+#   WAKE_LOCK                       锁屏后保持 accept 线程可调度
+# 匹配串末尾带单引号，是为了把 FOREGROUND_SERVICE 与 FOREGROUND_SERVICE_DATA_SYNC 分开：
+# 不带 ' 的话前者会被后者的前缀命中，少配一条也照样"通过"。
+Test-Ok ($badging -match "android\.permission\.FOREGROUND_SERVICE'") '已声明 FOREGROUND_SERVICE 权限（常驻主机）'
+Test-Ok ($badging -match 'android\.permission\.FOREGROUND_SERVICE_DATA_SYNC') '已声明 FOREGROUND_SERVICE_DATA_SYNC 权限（Android 14 的 dataSync 类型）'
+Test-Ok ($badging -match 'android\.permission\.POST_NOTIFICATIONS') '已声明 POST_NOTIFICATIONS 权限（Android 13+ 运行时申请）'
+Test-Ok ($badging -match 'android\.permission\.WAKE_LOCK') '已声明 WAKE_LOCK 权限（锁屏后 CPU 仍可调度）'
+Test-Ok ($permCount -eq 6) "权限正好 6 条：INTERNET + CAMERA + FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC + POST_NOTIFICATIONS + WAKE_LOCK（实际 $permCount 条）"
 # required=false 在 badging 里是单独一行 uses-feature-not-required：
 # 它保证「无相机的设备也能装」，扫码界面此时只剩「从图片选择」。
 Test-Ok ($badging -match 'uses-feature-not-required:\s*name=.android\.hardware\.camera.') '相机声明为非必需（无相机设备仍可安装）'
@@ -172,6 +183,11 @@ Write-Host ''
 Write-Host '【网络安全配置】' -ForegroundColor Yellow
 $xmltree = (& (Join-Path $Bt 'aapt2.exe') dump xmltree $Apk --file AndroidManifest.xml 2>&1) -join [Environment]::NewLine
 Test-Ok ($xmltree -match 'networkSecurityConfig') 'manifest 引用了 networkSecurityConfig'
+# 阶段 3：手机当数据主机的前台服务（常驻通知 + 锁屏后继续监听）
+Test-Ok ($xmltree -match 'ds\.app\.HostService') '前台主机 Service（ds.app.HostService）在清单里'
+Test-Ok ($xmltree -match 'foregroundServiceType') 'Service 声明了 foregroundServiceType（Android 14 必需）'
+# stopWithTask=false：用户划掉最近任务时不能把主机一起收走 —— 这是「手机当主机」的核心语义
+Test-Ok ($xmltree -match 'stopWithTask\(0x[0-9a-f]+\)=false') 'Service 的 stopWithTask=false（划掉任务不停止主机）'
 # 扫码界面是独立 Activity（不是叠在 WebView 上），未导出：只有本应用能拉起
 Test-Ok ($xmltree -match 'ds\.app\.ScanActivity') '扫码 Activity（ds.app.ScanActivity）在清单里'
 # 与配置文件并存时 API 24+ 以配置文件为准。留着 usesCleartextTraffic 只会让读代码的人
