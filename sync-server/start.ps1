@@ -32,6 +32,14 @@
   -PublicHost <host:port>：透传给 server.mjs 的 --public-host，二维码里就用这个地址
   （反代 / 端口映射 / 域名场景）；不给则由服务端自己枚举本机网卡。
 
+  本机配置（可选，不提交）：sync-server\host.config.json
+    开机自启的 vbs 是零参数调用本脚本，所以手写的 -Lan / -PublicHost 一次重启就丢（这就是
+    「二维码忽然又画不出来」的根因）。要长期开着的意图写进这个文件（已 gitignore）：
+      {"lan":true,"publicHost":"192.168.124.10:7788","tokenFile":".secrets\\sync-token.txt"}
+    三个键都可省；命令行参数优先。文件不存在或读不动 = 全按默认（只监听回环）。
+    publicHost 必须跟着本机局域网 IP 走：换网络 / DHCP 换地址后要改它，否则二维码里的地址
+    手机连不上（改完 stop.ps1 + start.ps1）。
+
   为什么不用 -RedirectStandardOutput/-RedirectStandardError 收服务日志（刻意）：
     Start-Process 一旦带重定向，就会以「继承句柄」的方式拉起子进程，于是长驻的 node 会把
     powershell 自己的 stderr 文件（也就是开机自启脚本里 2>> 的那个 autostart.err.log）
@@ -107,8 +115,59 @@ if ($Port -le 0) {
     }
 }
 
+# ── 本机配置（sync-server\host.config.json，可选，gitignore 过）─────────────
+# 为什么需要它：开机自启的 vbs 是零参数调用，手写的 -Lan / -PublicHost 在下一次登录时
+# 就被默认值盖掉了（2026-11-21 实测：一次重启后 7788 回到只监听 127.0.0.1，页面二维码
+# 变成 pair.reason=loopback）。所以要长期保留的本机意图必须落盘，写在这个文件里：
+#   {"lan":true,"publicHost":"192.168.124.10:7788","tokenFile":".secrets\\sync-token.txt"}
+# 三个键都可省。命令行参数优先：显式给了的键，文件里的同名键不生效。
+# 换网络 / DHCP 换了地址时改 publicHost（二维码里就是它），改完 stop.ps1 + start.ps1。
+$ConfigFile = Join-Path $ServerDir 'host.config.json'
+$ConfigLan = $null
+$ConfigPublicHost = ''
+$ConfigTokenFile = ''
+$ConfigFileRead = $false
+if (Test-Path -LiteralPath $ConfigFile) {
+    try {
+        # 用 .NET 读全文：5.1 与 7 都按 BOM 自动识别编码（Get-Content 的默认值两版不同）
+        $config = ([System.IO.File]::ReadAllText($ConfigFile)) | ConvertFrom-Json
+        if ($config -isnot [System.Management.Automation.PSCustomObject]) { throw '顶层必须是 JSON 对象' }
+        $configKeys = @($config.PSObject.Properties.Name)
+        if ($configKeys -contains 'lan') {
+            # 只认真正的布尔与常见字面量：字符串 false 用 [bool] 转型会变成 $true，太容易反着来
+            if ($config.lan -is [bool]) {
+                $ConfigLan = [bool]$config.lan
+            } elseif (([string]$config.lan) -match '^(?i:true|1|yes)$') {
+                $ConfigLan = $true
+            } elseif (([string]$config.lan) -match '^(?i:false|0|no)$') {
+                $ConfigLan = $false
+            } else {
+                throw ('lan 只能是 true / false，实际写的是：' + [string]$config.lan)
+            }
+        }
+        if ($configKeys -contains 'publicHost') { $ConfigPublicHost = ([string]$config.publicHost).Trim() }
+        if ($configKeys -contains 'tokenFile') { $ConfigTokenFile = ([string]$config.tokenFile).Trim() }
+        $ConfigFileRead = $true
+    } catch {
+        # 配置文件坏了不能拖死开机自启：退回默认（只监听回环），原因写进 start.log
+        Write-LogLine ('警告：本机配置读取失败，本次按默认参数启动：' + $_.Exception.Message)
+        $ConfigLan = $null
+        $ConfigPublicHost = ''
+        $ConfigTokenFile = ''
+    }
+}
+# 命令行优先：显式给了 -Lan / -PublicHost 就不让文件覆盖（$PSBoundParameters 只看显式传参）
+if (-not $PSBoundParameters.ContainsKey('Lan') -and $null -ne $ConfigLan) { $Lan = $ConfigLan }
+if (-not $PSBoundParameters.ContainsKey('PublicHost') -and $ConfigPublicHost) { $PublicHost = $ConfigPublicHost }
+if ($ConfigFileRead) {
+    $configLanText = '未指定'
+    if ($null -ne $ConfigLan) { $configLanText = [string]$ConfigLan }
+    Write-LogLine ('已读本机配置 {0}（lan={1}，publicHost={2}）' -f $ConfigFile, $configLanText, $PublicHost)
+}
+
 # ── 局域网开放（-Lan）──────────────────────────────────────────────────────
-# 默认关闭：开机自启的 vbs 不带这个开关，所以「自启 = 只监听 127.0.0.1」这条不变。
+# 默认关闭：开机自启的 vbs 零参数调用，所以缺省是「只监听 127.0.0.1」。
+# 要让它长期开放，就在 host.config.json 里写 lan: true（见上面「本机配置」）。
 # 放开时必须同时给口令 —— server.mjs 对「非回环 + 无口令」是硬拒绝（exit 1）。
 $ListenHost = '127.0.0.1'
 $LanToken = ''
@@ -119,7 +178,15 @@ if ($Lan) {
     $ListenHost = '0.0.0.0'
     $LanToken = $Token
     if (-not $LanToken -and $env:SYNC_TOKEN) { $LanToken = [string]$env:SYNC_TOKEN }
+    # 口令文件默认 <仓库>\.secrets\sync-token.txt；host.config.json 的 tokenFile 可改
     $TokenFile = Join-Path (Join-Path $RepoRoot '.secrets') 'sync-token.txt'
+    if ($ConfigTokenFile) {
+        if ([System.IO.Path]::IsPathRooted($ConfigTokenFile)) {
+            $TokenFile = $ConfigTokenFile
+        } else {
+            $TokenFile = Join-Path $RepoRoot $ConfigTokenFile
+        }
+    }
     if (-not $LanToken -and (Test-Path -LiteralPath $TokenFile)) {
         $firstLine = @(Get-Content -LiteralPath $TokenFile -TotalCount 1)
         if ($firstLine.Count -gt 0) { $LanToken = ([string]$firstLine[0]).Trim() }
@@ -320,7 +387,7 @@ if ($health -and $health.format -eq $SyncFormat) {
     Write-LogLine ('已在运行：{0}://127.0.0.1:{1}/api/health （format={2}，记录 {3} 条，会话 {4} 个）' -f $Scheme, $Port, $health.format, $health.records, $health.sessions)
     if ($Lan) {
         Write-LogLine '注意：服务已经在跑，本脚本不会重启它 —— 它当初是不是用 -Lan 起的无从判断'
-        Write-LogLine '      要切到局域网模式：先 .\sync-server\stop.ps1，再用 start.ps1 -Lan 起一次'
+        Write-LogLine '      要切到局域网模式：先 .\sync-server\stop.ps1，再用 start.ps1 起一次（-Lan 参数或 host.config.json）'
     }
     Write-LogLine '无需重复启动（幂等），退出码 0'
     exit 0

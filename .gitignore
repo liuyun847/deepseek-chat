@@ -13,8 +13,12 @@ build/
 tmp/
 # 多端同步服务的本地数据文件（sync-server/server.mjs --data 的默认位置）
 sync-server/data/
+# 组数据的手工备份（建组 / 复原前的快照，只在本机存在）
+sync-server/data-backup*/
 # 自签 TLS 证书与私钥（sync-server/gen-cert.mjs 生成）
 sync-server/tls/
+# 本机启动参数（lan / publicHost / tokenFile）：随机器而变，由 start.ps1 读取
+sync-server/host.config.json
 # APK 产物（tools/build-apk.ps1 输出，中间产物落在 build/）
 dist-apk/
 # 签名私钥：绝不可提交。丢了它就无法覆盖升级已安装的应用
