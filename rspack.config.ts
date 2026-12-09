@@ -16,6 +16,13 @@ const { version } = JSON.parse(
 const SECRET_FILE = '.secrets/api-key.txt'
 
 /**
+ * 第三方搜索（Tavily 协议）的密钥文件：单行 key，同样被 .gitignore 忽略。
+ * 值来自 DSH 的凭据 `~\.dsh\.credentials.yaml` 的 refs.TAVILY_API_KEY（见
+ * .dsh/.project/deepseek-chat-拒答处理/REFUSAL.md §3），这里只从文件/环境变量读，源码里不出现。
+ */
+const SEARCH_SECRET_FILE = '.secrets/tavily-key.txt'
+
+/**
  * 读取内置 API Key。
  *
  * 为什么不写进 src/ 或环境变量：key 绝不能进 git，源码里也不该出现；
@@ -28,6 +35,27 @@ const readBuiltinApiKey = (): string => {
   try {
     const key = readFileSync(path.join(root, SECRET_FILE), 'utf8').trim()
     return /^sk-[A-Za-z0-9]{16,}$/.test(key) ? key : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 读取内置的第三方搜索 Key：环境变量 TAVILY_API_KEY 优先，其次 ${SEARCH_SECRET_FILE}。
+ *
+ * Tavily 的 key 形如 `tvly-xxxxxxxx`，但这里只做「非空、无空白、长度≥8」的粗校验：
+ * 换提供方（同一套 /search 协议的兼容服务）时不必改这里。
+ *
+ * @returns 可用的搜索 key；没有配置时返回空串
+ */
+const readBuiltinSearchKey = (): string => {
+  const fromEnv = process.env.TAVILY_API_KEY?.trim() ?? ''
+  if (fromEnv) {
+    return fromEnv
+  }
+  try {
+    const key = readFileSync(path.join(root, SEARCH_SECRET_FILE), 'utf8').trim()
+    return /^\S{8,}$/.test(key) ? key : ''
   } catch {
     return ''
   }
@@ -53,6 +81,8 @@ const keyFingerprint = (key: string): string =>
 const inlineApiKey = process.env.DS_INLINE_KEY !== '0'
 
 const builtinApiKey = inlineApiKey ? readBuiltinApiKey() : ''
+// 与 API key 共用同一个开关：DS_INLINE_KEY=0（本机 Web 服务托管）时密钥只留在服务端
+const builtinSearchKey = inlineApiKey ? readBuiltinSearchKey() : ''
 // 用 process.stdout 而不是 console：本文件在 oxlint 的 no-console 规则覆盖范围内
 process.stdout.write(
   builtinApiKey
@@ -60,6 +90,11 @@ process.stdout.write(
     : inlineApiKey
       ? `[build] 未找到 ${SECRET_FILE}，产物不含内置 key：在设置里手动填\n`
       : '[build] DS_INLINE_KEY=0：产物不含内置 key（给本机 Web 服务托管用）\n'
+)
+process.stdout.write(
+  builtinSearchKey
+    ? `[build] 已注入第三方搜索 key（${keyFingerprint(builtinSearchKey)}）\n`
+    : '[build] 未配置第三方搜索 key（TAVILY_API_KEY 或 ' + SEARCH_SECRET_FILE + '）：拒答重试开关需在设置里手填\n'
 )
 
 const cssLoader = {
@@ -135,6 +170,7 @@ export const createConfig = ({
     new rspack.DefinePlugin({
       __API_ORIGIN__: JSON.stringify(apiOrigin),
       __DS_BUILTIN_API_KEY__: JSON.stringify(builtinApiKey),
+      __DS_BUILTIN_SEARCH_KEY__: JSON.stringify(builtinSearchKey),
     }),
     new rspack.CopyRspackPlugin({
       patterns: [{ from: path.resolve(root, 'LICENSE'), to: 'LICENSE', toType: 'file' }],

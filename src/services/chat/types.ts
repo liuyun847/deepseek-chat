@@ -82,8 +82,21 @@ export type AssistantMessage = MessageBranch & {
   thinking?: boolean
   /** 请求时的推理强度快照；仅在 thinking 为 true 时参与请求，续写沿用 */
   effort?: ReasoningEffort
-  /** 请求时是否声明 deepseek_web_search；关闭时仍声明 deepseek_read_url */
+  /**
+   * 请求时是否声明 deepseek_web_search；关闭时仍声明 deepseek_read_url。
+   * 模型不支持服务端工具时两者都不会声明，此时该值为 false 并由 searchFallback 说明原因。
+   */
   search?: boolean
+  /**
+   * 联网降级的说明：用户开着智能搜索、但当前模型不支持服务端工具（见 services/modelCapabilities.ts）。
+   * 只用于在回答下方给一行淡提示，不参与请求。
+   */
+  searchFallback?: 'modelUnsupported'
+  /**
+   * 本条回答是「服务端拒答后自动用第三方搜索重试」产生的。
+   * 只用于防止重试再被拒答时无限套娃，不参与请求与展示。
+   */
+  thirdPartySearch?: boolean
   /** 本轮请求的系统信息快照；各回答版本独立保存，续写沿用。历史消息中缺省的快照保持为空。 */
   latestReminder?: string
   /** 是否允许作为续写前缀；仍需满足回复状态与内容限制。 */
@@ -93,6 +106,11 @@ export type AssistantMessage = MessageBranch & {
   blocks: ReplyBlock[]
   stopReason?: StopReason
   stopDetails?: StopDetails
+  /**
+   * 服务端拒答（stop_reason: refusal）标记，由 reply.ts 的 settleReply 打上。
+   * 拒绝时正文与思考照常保留并展示，界面据此显示警示横幅；导入的历史只有 stopReason。
+   */
+  refused?: boolean
   /** 最近一次请求的用量，续写后更新 */
   usage?: MessageUsage
   error?: {

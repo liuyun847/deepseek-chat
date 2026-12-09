@@ -47,6 +47,35 @@ const normalize = (models: ModelInfo[]): ModelInfo[] => {
   })
 }
 
+/** 拿不到模型上限时用的兜底 max_tokens：服务端在请求不带该字段时非思考模式只给 8192 */
+export const DEFAULT_MAX_TOKENS = 32768
+
+/**
+ * 一次请求要多少输出 token 的封顶值。
+ *
+ * max_tokens 含思考 token。模型声明的 max_output_tokens（当前两个模型都是 393216）一次要满额
+ * 太激进：既放大了模型无限铺开的可能，也让误发的长请求代价翻倍。64K 足够单轮长回答，
+ * 真撞上了还有「继续生成」接着补（见 chat/reply.ts 的 canContinueReply）。
+ */
+export const MAX_TOKENS_CEILING = 65536
+
+/**
+ * 本次请求该带多大的 max_tokens。
+ *
+ * 请求不带 max_tokens 时服务端非思考模式按 8192 截停，几万字的回答会被无声砍断，所以每次请求
+ * 都显式给上限：优先用 GET /models 的 max_output_tokens（模型条目里的原值，已被缓存保留），
+ * 再与 MAX_TOKENS_CEILING 取小；模型不在列表里（内置兜底、拉取失败、还没拉回来）时用
+ * DEFAULT_MAX_TOKENS。
+ *
+ * @param model 模型 id
+ * @returns 请求里的 max_tokens，恒为正整数，且不超过该模型声明上限
+ */
+export const requestMaxTokens = (model: string): number => {
+  const limit = useModelList.getState().models.find((item) => item.id === model)?.max_output_tokens
+  const declared = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : null
+  return declared === null ? DEFAULT_MAX_TOKENS : Math.min(declared, MAX_TOKENS_CEILING)
+}
+
 /** 已成功拉取的 Key；同一个 Key 再打开设置不重复请求 */
 let loadedFor: string | null = null
 /** 请求序号：Key 变化或手动重试后，旧响应回来时直接丢弃 */

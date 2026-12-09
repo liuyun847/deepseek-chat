@@ -8,6 +8,7 @@ import {
   IconThinkOutline14,
 } from '../base/icons.js'
 import { setSearch, setThinking, useSettings } from '../../services/settings.js'
+import { clearServerCapabilities, useToolFlavor } from '../../services/modelCapabilities.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { sendMessage, stopReply, useChatStore } from '../../services/chat/store.js'
 import {
@@ -52,7 +53,13 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const thinking = useSettings((state) => state.thinking)
   const importingHistory = useChatStore((state) => state.importingHistory)
   const isMobile = useIsMobile()
-  const search = useSettings((state) => state.search)
+  const model = useSettings((state) => state.model)
+  const searchPreference = useSettings((state) => state.search)
+  // 模型连标准搜索工具都不支持时联网不可能生效：开关按「已关闭」显示并置灰。
+  // 只降级到标准搜索工具（flavor = standard）的模型仍可联网，开关照常可用。
+  // 用户的选择本身保留，切回支持的模型后自动恢复，不需要额外的模型切换副作用。
+  const searchAvailable = useToolFlavor(model) !== 'none'
+  const search = searchPreference && searchAvailable
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const togglesRef = useRef<HTMLDivElement>(null)
@@ -103,6 +110,20 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
 
   // 排队、上传中或上传失败的附件都留在输入框，全部上传成功后才能发送
   const canSend = !importingHistory && !streaming && draftReady
+
+  /**
+   * 智能搜索开关：可用时正常切换；已知不支持时点一下等于「重新探一次」——
+   * 清掉该模型的能力记录并打开开关，下一轮请求会再发给服务端确认（仍不支持就静默降级，不会有红字）。
+   */
+  const toggleSearch = () => {
+    if (searchAvailable) {
+      setSearch(!search)
+      return
+    }
+    clearServerCapabilities(model)
+    setSearch(true)
+    showToast(t('searchRetryProbe'))
+  }
 
   const send = () => {
     if (
@@ -184,13 +205,20 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
               <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
             </button>
           </Tooltip>
-          <Tooltip content={t('deactivatedSearchTooltip')}>
+          <Tooltip
+            content={searchAvailable ? t('deactivatedSearchTooltip') : t('searchUnavailableModel')}
+          >
             <button
               type="button"
-              className={clsx(styles.toggle, search && styles.selected)}
+              className={clsx(
+                styles.toggle,
+                search && styles.selected,
+                !searchAvailable && styles.unavailable
+              )}
               aria-label={t('search')}
               aria-pressed={search}
-              onClick={() => setSearch(!search)}
+              aria-disabled={!searchAvailable}
+              onClick={toggleSearch}
             >
               <IconGlobeLanguageOutline14 />
               <span className={styles.toggleLabel}>{t('search')}</span>

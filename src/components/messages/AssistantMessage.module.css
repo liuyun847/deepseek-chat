@@ -81,6 +81,14 @@
   }
 }
 
+/* 降级说明：淡提示，不是错误，别用状态色 */
+.hint {
+  margin-top: 6px;
+  font-size: var(--ds-fs-13);
+  line-height: var(--ds-lh-20);
+  color: var(--dsw-alias-label-dimmed);
+}
+
 .bottom {
   position: relative;
   left: -6px;

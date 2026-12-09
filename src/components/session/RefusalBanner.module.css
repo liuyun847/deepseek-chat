@@ -1,0 +1,45 @@
+/*
+ * 拒答警示横幅：贴在输入框上方。
+ *
+ * 配色与提示条（LocalServiceBanner）一致用半透明琥珀：该回复「可能不完整」属提醒而非错误，
+ * 不用红色错误色；半透明保证浅色/深色主题下都能读。
+ */
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 8px 8px 12px;
+  font-size: var(--ds-fs-14);
+  line-height: var(--ds-lh-22);
+  color: var(--dsw-alias-label-primary);
+  background-color: rgb(255 193 7 / 0.18);
+  border: 1px solid rgb(255 193 7 / 0.4);
+  border-radius: 8px;
+}
+
+.icon {
+  display: flex;
+  flex: none;
+  color: rgb(255 152 0);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+}
+
+.close {
+  flex: none;
+  padding: 2px 8px;
+  font: inherit;
+  color: var(--dsw-alias-label-secondary);
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.close:hover {
+  background-color: rgb(255 193 7 / 0.22);
+}

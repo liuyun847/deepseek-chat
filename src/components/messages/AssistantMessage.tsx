@@ -4,7 +4,7 @@ import { memo } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
 import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
+import { canContinueReply, isRefusedReply } from '../../services/chat/reply.js'
 import { continueReply, regenerateReply } from '../../services/chat/store.js'
 import type { AssistantMessage as AssistantMessageType } from '../../services/chat/types.js'
 import { openSettings } from '../settings/settingsDialogState.js'
@@ -47,9 +47,9 @@ export const AssistantMessage = memo(function AssistantMessage({
   const view = useReplyView(message, streaming)
   const panelEntry = useSearchPanel((state) => state.entry)
   const notice = streaming ? null : describeReply(message)
-  // 安全拒绝：已下发的思考与正文按协议丢弃，只显示模板答复。
-  const refused = message.stopReason === 'refusal'
-  const answer = refused ? null : view.answer
+  // 安全拒绝：正文与思考照常展示，警示由输入框上方的横幅（RefusalBanner）承担。
+  const refused = isRefusedReply(message)
+  const answer = view.answer
   const responseText = [answer?.text, notice?.presentation === 'response' ? notice.text : null]
     .filter(Boolean)
     .join('\n\n')
@@ -58,14 +58,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   const summaryEntry = `${message.id}-summary`
   return (
     <div className={styles.message}>
-      {refused ? null : (
-        <ReplyArea
-          message={message}
-          view={view}
-          streaming={streaming}
-          hasResponse={!!responseText}
-        />
-      )}
+      <ReplyArea message={message} view={view} streaming={streaming} hasResponse={!!responseText} />
       {answer ? (
         <Markdown
           className="ds-assistant-message-main-content"
@@ -124,6 +117,9 @@ export const AssistantMessage = memo(function AssistantMessage({
           </span>
         </div>
       ) : null}
+      {!streaming && message.searchFallback === 'modelUnsupported' ? (
+        <div className={styles.hint}>{t('searchFallbackNotice')}</div>
+      ) : null}
       {!streaming && !refused && view.searchResults.length > 0 ? (
         <div
           className={clsx(styles.summary, panelEntry === summaryEntry && styles.summaryActive)}
@@ -148,7 +144,7 @@ export const AssistantMessage = memo(function AssistantMessage({
               icon={<IconRefreshOutline16 />}
               tooltip={t('regenerate')}
               tooltipPlacement="bottom"
-              disabled={busy || refused}
+              disabled={busy}
               onClick={() => regenerateReply(sessionId, message.id)}
             />
           </div>

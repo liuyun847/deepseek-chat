@@ -10,6 +10,7 @@
     "build": "rm -rf dist && NODE_ENV=production rspack build -c rspack.config.ts",
     "build:web": "NODE_ENV=production DS_INLINE_KEY=0 rspack build -c rspack.config.ts",
     "type": "tsc -p tsconfig.json",
+    "test": "node --test local-server/*.test.mjs",
     "lint": "oxlint src rspack.config.ts local-server",
     "format": "oxfmt --write ."
   },

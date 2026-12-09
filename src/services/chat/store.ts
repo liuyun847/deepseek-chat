@@ -4,7 +4,17 @@ import { ApiError, streamMessage } from '../api/client.js'
 import type { CreateMessageRequest } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../attachments.js'
+import {
+  getServerCapabilityError,
+  isServerFeatureSupported,
+  markServerFeaturesUnsupported,
+  toolFlavor,
+  type ToolFlavor,
+} from '../modelCapabilities.js'
+import { fetchLinkContext } from '../linkContext.js'
+import { requestMaxTokens } from '../models.js'
 import { getActivePromptContent } from '../prompts.js'
+import { formatSearchContext, searchThirdParty } from '../search.js'
 import { useSettings } from '../settings.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
@@ -15,10 +25,11 @@ import {
   getDraft,
   prepareDraftMessage,
 } from './drafts.js'
-import { createLatestReminder } from './latestReminder.js'
+import { createDateNotice, createLatestReminder } from './latestReminder.js'
 import {
   applyEvent,
   canContinueReply,
+  createStreamState,
   getContextRounds,
   settleReply,
   toRequestMessages,
@@ -42,8 +53,30 @@ const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
 
-/** 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）。 */
-const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
+/** 标准搜索工具每轮最多搜几次：给 3 次，够"搜一次再补一次"，又不至于被连续搜索拖长 */
+const STANDARD_SEARCH_MAX_USES = 3
+
+/**
+ * 按档位组装服务端工具。
+ *
+ * - deepseek：扩展工具 —— 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）；
+ * - standard：该模型拒绝扩展工具，只声明 Anthropic 标准搜索工具 web_search_20250305
+ *   （它没有等价的抓取工具，读链接改由本机 /tools/fetch 代抓）；
+ * - none：一个都不声明。
+ *
+ * @param search 智能搜索开关
+ * @param flavor 模型档位
+ * @returns 请求里的 tools 数组
+ */
+const serverTools = (search: boolean, flavor: ToolFlavor): CreateMessageRequest['tools'] => {
+  if (flavor === 'none') {
+    return []
+  }
+  if (flavor === 'standard') {
+    return search
+      ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: STANDARD_SEARCH_MAX_USES }]
+      : []
+  }
   const tools: CreateMessageRequest['tools'] = [
     { type: 'deepseek_read_url', name: 'deepseek_read_url' },
   ]
@@ -51,6 +84,30 @@ const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
     tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' })
   }
   return tools
+}
+
+/** 服务端拒绝扩展能力后，去掉对应参数重发的最多次数（能力共三项，最坏情况是一次一项） */
+const SERVER_FEATURE_RETRY_LIMIT = 3
+/** 模型不支持自动标题时，本地标题的最大长度（按字符计，超出截断） */
+const LOCAL_TITLE_LENGTH = 24
+
+/**
+ * 该模型可用的服务端扩展能力。
+ * 能力表由 modelCapabilities.ts 按模型记在本地，这里只做一次快照供组装请求用。
+ *
+ * @param model 模型 id
+ * @returns 联网档位（deepseek / standard / none）与 title、latestReminder 是否可用
+ */
+const serverFeatures = (
+  model: string
+): { flavor: ToolFlavor; tools: boolean; title: boolean; latestReminder: boolean } => {
+  const flavor = toolFlavor(model)
+  return {
+    flavor,
+    tools: flavor !== 'none',
+    title: isServerFeatureSupported(model, 'title'),
+    latestReminder: isServerFeatureSupported(model, 'latestReminder'),
+  }
 }
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
@@ -300,6 +357,9 @@ export const bindChatPersistence = () => {
  */
 const createReply = (): AssistantMessage => {
   const { model, reasoningEffort, thinking, search } = useSettings.getState()
+  // 模型连标准搜索工具都不支持时联网不可能生效：快照按「未开启」记，并留下降级原因供回答下方提示。
+  // 用户的选择本身不动，切回支持的模型后开关会照旧生效。
+  const searchable = search && toolFlavor(model) !== 'none'
   return {
     id: createId(),
     role: 'assistant',
@@ -307,7 +367,8 @@ const createReply = (): AssistantMessage => {
     model,
     thinking,
     effort: reasoningEffort,
-    search,
+    search: searchable,
+    ...(search && !searchable ? { searchFallback: 'modelUnsupported' as const } : {}),
     prefix: true,
     status: 'pending',
     blocks: [],
@@ -795,7 +856,16 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
 }
 
-type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
+type Request = {
+  history: Message[]
+  question: UserMessage
+  prefix?: AssistantMessage
+  /**
+   * 第三方搜索结果的附加上下文（只有「拒答后自动重试」会带）。
+   * 与代抓链接正文同一位置：拼在本轮提问之后，不进会话记录。
+   */
+  searchContext?: string
+}
 
 /** 把补传得到的 serverId 写回会话里所有引用同一附件的消息（编辑、重新生成会共用附件） */
 const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
@@ -1003,9 +1073,83 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
   })
 
 /**
+ * 模型不支持自动标题时，用本轮提问正文兜一个本地标题。
+ * 只在会话还没有标题、且本轮仍被允许写标题时生效；手动重命名过的会话不会被覆盖。
+ *
+ * @param sessionId 会话 id
+ * @param controller 本轮请求的控制器，titleRequests 用它判断是否还能写标题
+ * @param question 本轮提问
+ * @sideeffect 更新会话标题、移出 titleRequests 并落盘
+ */
+const applyLocalTitle = (sessionId: string, controller: AbortController, question: UserMessage) => {
+  const text = question.content.trim().replace(/\s+/g, ' ')
+  if (!text || !titleRequests.has(controller) || get().importingHistory) {
+    return
+  }
+  const title = text.length > LOCAL_TITLE_LENGTH ? `${text.slice(0, LOCAL_TITLE_LENGTH)}…` : text
+  titleRequests.delete(controller)
+  updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
+  persist(sessionId)
+}
+
+/**
+ * 服务端拒答后的「第三方搜索重试」。
+ *
+ * 流程：按设置里的第三方搜索（Tavily 协议）搜一次本轮提问 → 把结果作为附加上下文重新请求模型，
+ * 并且**关掉模型自带的服务端搜索工具**（需求要的是走第三方搜索）。
+ *
+ * 新回答作为同一提问下的**另一个版本**追加，而不是覆盖：拒答原文按需求 1 必须保留，
+ * 用户可以用回答下方的版本切换（BranchSwitcher）在两份之间来回看。
+ *
+ * 失败静默：未配置 key、搜索报错、空结果、会话已在生成 —— 一律直接返回，不弹错、不改动现有回答。
+ *
+ * @param sessionId 会话 id
+ * @param refusedId 触发本次重试的拒答消息 id
+ * @sideeffect 成功时新增一条回答消息并启动一次流式请求
+ */
+const retryRefusedWithSearch = async (sessionId: string, refusedId: string) => {
+  if (!useSettings.getState().refusalSearchRetry || getStreamController(sessionId)) {
+    return
+  }
+  const session = getSession(sessionId)
+  if (!session || get().importingHistory) {
+    return
+  }
+  const path = getVisibleMessages(session)
+  const index = path.findIndex((message) => message.id === refusedId)
+  const question = path[index - 1]
+  if (question?.role !== 'user') {
+    return
+  }
+  const sources = await searchThirdParty(question.content).catch(() => [])
+  const searchContext = formatSearchContext(sources)
+  // 搜索期间用户可能已经停止、切换会话或开始新一轮生成
+  if (!searchContext || getStreamController(sessionId) || get().importingHistory) {
+    return
+  }
+  const reply: AssistantMessage = {
+    ...createReply(),
+    // 走第三方搜索而不是模型自带搜索：这一轮不再声明服务端搜索工具
+    search: false,
+    thirdPartySearch: true,
+  }
+  updateSession(sessionId, (current) => ({
+    ...appendBranch(current, question.id, [reply]),
+    updatedAt: Date.now(),
+  }))
+  persist(sessionId)
+  void streamReply(sessionId, reply, {
+    history: path.slice(0, index - 1),
+    question,
+    searchContext,
+  })
+}
+
+/**
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
  * 补传失败时回复记为 upload 错误，可重试。
  * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
+ * 服务端判定「该模型不支持某项扩展能力」时记下能力缺口并去掉参数重发，不计入报错。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
@@ -1027,30 +1171,58 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       /** 附件补齐前出错属于上传失败，请求还没有发出 */
       let preparing = true
       let receivedContent = false
+      /** 本次请求用的模型与它的扩展能力；被服务端拒绝后由 catch 更新，下一轮按新能力组装 */
+      let requestModel = initial.model ?? useSettings.getState().model
+      let features = serverFeatures(requestModel)
       try {
         const prepared = await prepareFiles(sessionId, request, controller.signal)
         preparing = false
+        const { apiKey, model, reasoningEffort } = useSettings.getState()
+        requestModel = initial.model ?? model
+        features = serverFeatures(requestModel)
         // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
-        const latestReminder = prepared.prefix
-          ? prepared.prefix.latestReminder
-          : createLatestReminder(useSettings.getState())
-        reply = { ...reply, latestReminder }
-        updateReply(sessionId, reply)
-        persist(sessionId)
+        // 模型不支持 latest_reminder 时不生成也不保存，免得存下一份从来没发出去过的快照。
+        if (features.latestReminder) {
+          const latestReminder = prepared.prefix
+            ? prepared.prefix.latestReminder
+            : createLatestReminder(useSettings.getState())
+          reply = { ...reply, latestReminder }
+          updateReply(sessionId, reply)
+          persist(sessionId)
+        }
+        // 不能声明服务端 read_url 时，由本机服务代抓本轮提问里的链接（抓不到就静默跳过）；
+        // 拒答后的搜索重试已经带着第三方结果，就不再代抓链接，免得两段上下文互相挤占
+        const linkContext =
+          request.searchContext ??
+          (features.flavor === 'deepseek'
+            ? undefined
+            : await fetchLinkContext(prepared.question.content, controller.signal))
         const messages = toRequestMessages(
           prepared.history,
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
-          latestReminder
+          {
+            latestReminder: reply.latestReminder,
+            remindable: features.latestReminder,
+            linkContext,
+            // 本轮声明了标准搜索工具时，历史里的搜索块也一起回传：模型能引用上一轮的来源
+            searchHistory: features.flavor === 'standard' && (initial.search ?? false),
+          }
         )
-        const { apiKey, model, reasoningEffort } = useSettings.getState()
         const events = streamMessage(
           apiKey ?? '',
           {
-            model: initial.model ?? model,
-            // 系统提示词在发请求这一刻取值：切换提示词只影响之后的请求，已发送的消息不重写
-            system: getActivePromptContent(),
+            model: requestModel,
+            // 不带 max_tokens 时服务端非思考模式按 8192 截停，长回答会被无声砍断；
+            // 取值按该模型的 max_output_tokens 算（含思考 token 的总额度，见 services/models.ts）
+            max_tokens: requestMaxTokens(requestModel),
+            // 系统提示词在发请求这一刻取值：切换提示词只影响之后的请求，已发送的消息不重写。
+            // 模型不支持 latest_reminder 时用它兜住「今天是几号」：在末尾补一行日期与时区，
+            // 一天之内不变（不破坏 system 前缀缓存），也不进 messages（不污染会话）。
+            system: features.latestReminder
+              ? getActivePromptContent()
+              : `${getActivePromptContent()}\n\n${createDateNotice(useSettings.getState())}`,
             messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
             // thinking.type 显式决定开关，effort 只决定强度；关闭思考时不传，避免被误读为开启
@@ -1058,12 +1230,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
               ? { output_config: { effort: initial.effort ?? reasoningEffort } }
               : {}),
             safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
-            ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+            // 扩展工具会被该模型 400 拒绝时改用标准搜索工具；连标准工具都不支持才一个都不声明。
+            tools: serverTools(initial.search ?? false, features.flavor),
+            ...(titleRequests.has(controller) && features.title
+              ? { title: { enabled: true } }
+              : {}),
           },
           controller.signal
         )
-        const blockIndexes = new Map<number, number>()
+        const streamState = createStreamState()
         for await (const event of events) {
           receivedContent ||= event.type === 'content_block_start'
           if (
@@ -1078,7 +1253,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
             titleRequests.delete(controller)
           }
-          reply = applyEvent(reply, event, Date.now(), blockIndexes)
+          reply = applyEvent(reply, event, Date.now(), streamState)
           if (document.visibilityState === 'hidden') {
             flush()
           } else {
@@ -1086,6 +1261,21 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
         }
         reply = settleReply(reply, 'done', Date.now())
+        // 拒答已按「保留正文 + 警示横幅」收尾；开了「第三方搜索重试」就再起一个回答版本。
+        // 用 setTimeout 而不是直接 await：本轮的收尾（落盘、释放 streaming）必须先生效，
+        // 否则新请求会被 getStreamController 判定为「本会话正在生成」。
+        if (
+          reply.stopReason === 'refusal' &&
+          !initial.thirdPartySearch &&
+          useSettings.getState().refusalSearchRetry
+        ) {
+          const refusedId = reply.id
+          setTimeout(() => void retryRefusedWithSearch(sessionId, refusedId), 0)
+        }
+        // 服务端不为这个模型生成标题时，用本轮提问兜一个本地标题，避免会话一直显示「未命名对话」
+        if (!features.title) {
+          applyLocalTitle(sessionId, controller, prepared.question)
+        }
         break
       } catch (error) {
         if (controller.signal.aborted) {
@@ -1100,6 +1290,32 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             retryable: isRetryableApiError(error),
           })
           break
+        }
+        // 服务端拒绝扩展能力（搜索/链接阅读、自动标题、latest_reminder）：记下该模型的缺口后重发，
+        // 把 400 吞掉。工具是分两级降的：先换标准搜索工具（联网照旧），仍被拒才彻底关联网。
+        // 已收到内容块时不重发，避免重复输出。
+        const capability = receivedContent ? null : getServerCapabilityError(error)
+        if (capability && attempt < SERVER_FEATURE_RETRY_LIMIT) {
+          const target = capability.model ?? requestModel
+          // 已经降到标准工具还报同样的错 → 这个模型根本不能联网，记成 tools（none）
+          const degraded = capability.features.map((feature) =>
+            feature === 'standardTools' && toolFlavor(target) === 'standard'
+              ? ('tools' as const)
+              : feature
+          )
+          const changed = degraded.filter((feature) => isServerFeatureSupported(target, feature))
+          if (changed.length > 0) {
+            markServerFeaturesUnsupported(target, changed)
+            // 文案里的模型 id 与本地发送的不一致时两处都记，下一轮才不会重复踩同一个 400
+            if (target !== requestModel) {
+              markServerFeaturesUnsupported(requestModel, changed)
+            }
+            if (changed.includes('tools') && reply.search) {
+              reply = { ...reply, search: false, searchFallback: 'modelUnsupported' }
+              updateReply(sessionId, reply)
+            }
+            continue
+          }
         }
         // 附件失效：重新补传后重发。收到过内容块（含丢弃的客户端工具）后不自动重发。
         if (

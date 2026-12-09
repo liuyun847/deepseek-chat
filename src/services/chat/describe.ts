@@ -1,6 +1,7 @@
 import { isTranslationKey, translate } from '../../i18n/index.js'
 import { classifyStatus } from '../api/errors.js'
 import { LOCAL_SERVICE_NOTICE_KEYS, isLocalService } from '../localService.js'
+import { isRefusedReply } from './reply.js'
 import type { AssistantMessage } from './types.js'
 
 export type Notice = {
@@ -58,12 +59,25 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
   if (reply.status === 'error' && template) {
     return { text: template }
   }
-  if (reply.stopReason === 'refusal') {
-    // 导入的拒绝回复优先展示归档中的模板，普通正文仍不可展示。
-    return { text: template || translate('replyRefused'), presentation: 'response' }
+  if (isRefusedReply(reply)) {
+    // 拒答正文已保留（见 reply.ts 的 settleReply），不再用模板作答覆盖真实输出；
+    // 旧归档里被协议丢弃的回答只剩模板，依旧按正文展示，免得导入后一片空白。
+    const kept = reply.blocks.some(
+      (block) => block.type === 'text' && !block.isTemplate && block.text.trim() !== ''
+    )
+    if (kept) {
+      return null
+    }
+    return template
+      ? { text: template, presentation: 'response' }
+      : { text: translate('replyRefused'), presentation: 'response' }
   }
   if (template) {
     return { text: template, presentation: 'response' }
+  }
+  // 正常结束但撞上输出上限：正文被截断，提示可以接着补（此时底部会显示「继续生成」）
+  if (reply.status === 'done' && reply.stopReason === 'max_tokens') {
+    return { text: translate('replyMaxTokensTruncated') }
   }
   return null
 }

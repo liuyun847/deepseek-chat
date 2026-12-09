@@ -50,6 +50,12 @@ export const FONT_SCALE_OPTIONS: { value: FontScale; label: TranslationKey }[] =
 export const DEFAULT_SYNC_SERVER = 'https://127.0.0.1:7788'
 
 /**
+ * 第三方搜索的默认端点：Tavily 官方，与 DSH 里 `dsh-web-search-uapi` 的 tavilyBaseURL 默认值一致。
+ * 任何实现了同款 `POST {endpoint}/search` 的服务都可以在这里换掉。
+ */
+export const DEFAULT_SEARCH_ENDPOINT = 'https://api.tavily.com'
+
+/**
  * 本机设置，存 localStorage：API Key、语言、主题、字号、位置、模型、推理强度、
  * 深度思考与智能搜索开关、侧边栏收起状态、多端同步的服务地址与设备身份。
  */
@@ -66,6 +72,15 @@ type Settings = {
   reasoningEffort: ReasoningEffort
   thinking: boolean
   search: boolean
+  /**
+   * 服务端拒答（stop_reason: refusal）后，是否自动用第三方搜索重试一次。
+   * 默认关：会额外消耗第三方搜索额度，且属于对模型输出的二次加工。
+   */
+  refusalSearchRetry: boolean
+  /** 第三方搜索端点基址（追加 /search）；空串用 DEFAULT_SEARCH_ENDPOINT */
+  searchRetryEndpoint: string
+  /** 第三方搜索 key；优先用户手填，没有时用构建期内置值 */
+  searchRetryApiKey: string | null
   siderCollapsed: boolean
   /** 多端同步服务地址；空串表示还没配置 */
   syncServerUrl: string
@@ -95,6 +110,9 @@ const KEYS = {
   reasoningEffort: 'chat-demo:reasoning-effort',
   thinking: 'chat-demo:thinking',
   search: 'chat-demo:search',
+  refusalSearchRetry: 'chat-demo:refusal-search-retry',
+  searchRetryEndpoint: 'chat-demo:search-retry-endpoint',
+  searchRetryApiKey: 'chat-demo:search-retry-api-key',
   siderCollapsed: 'chat-demo:sider-collapsed',
   syncServerUrl: 'chat-demo:sync-server',
   syncDeviceName: 'chat-demo:sync-device-name',
@@ -149,6 +167,29 @@ const builtinApiKey = (): string | null => {
   // 没有构建期注入时该标识符不存在，typeof 是唯一不会抛错的读法
   const baked = typeof __DS_BUILTIN_API_KEY__ === 'string' ? __DS_BUILTIN_API_KEY__.trim() : ''
   return baked || null
+}
+
+/**
+ * 构建期注入的第三方搜索 key（来自 .secrets/tavily-key.txt 或构建时的 TAVILY_API_KEY）。
+ * 与内置 API Key 一样只存在于产物里，不写进 localStorage，也不参与多端同步。
+ *
+ * @returns 可用的搜索 key，或 null（没配置，需要用户在设置里手填）
+ */
+const builtinSearchApiKey = (): string | null => {
+  const baked =
+    typeof __DS_BUILTIN_SEARCH_KEY__ === 'string' ? __DS_BUILTIN_SEARCH_KEY__.trim() : ''
+  return baked || null
+}
+
+/**
+ * 第三方搜索当前生效的 key 是否就是构建期内置的那个：设置面板据此提示「已内置」。
+ *
+ * @param apiKey 当前生效的搜索 key
+ * @returns 与内置值相同时为 true
+ */
+export const isBuiltinSearchApiKey = (apiKey: string | null): boolean => {
+  const builtin = builtinSearchApiKey()
+  return builtin !== null && apiKey === builtin
 }
 
 /**
@@ -269,6 +310,9 @@ const readSettings = (): Settings => ({
   reasoningEffort: initialReasoningEffort(),
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
+  refusalSearchRetry: read(KEYS.refusalSearchRetry) === 'true',
+  searchRetryEndpoint: read(KEYS.searchRetryEndpoint)?.trim() ?? '',
+  searchRetryApiKey: read(KEYS.searchRetryApiKey)?.trim() || builtinSearchApiKey(),
   siderCollapsed: read(KEYS.siderCollapsed) === 'true',
   syncServerUrl: read(KEYS.syncServerUrl)?.trim() ?? '',
   syncDeviceName: initialSyncDeviceName(),
@@ -441,6 +485,28 @@ export const setSearch = (search: boolean) => {
   write(KEYS.search, String(search))
   touchSettingsUpdatedAt()
   useSettings.setState({ search })
+}
+
+export const setRefusalSearchRetry = (refusalSearchRetry: boolean) => {
+  write(KEYS.refusalSearchRetry, String(refusalSearchRetry))
+  useSettings.setState({ refusalSearchRetry })
+}
+
+/** 保存第三方搜索端点；空串表示用默认端点（DEFAULT_SEARCH_ENDPOINT） */
+export const setSearchRetryEndpoint = (endpoint: string) => {
+  const value = endpoint.trim()
+  write(KEYS.searchRetryEndpoint, value || null)
+  useSettings.setState({ searchRetryEndpoint: value })
+}
+
+/**
+ * 保存第三方搜索 key；空串回退到构建期内置值，没有内置值时即为 null。
+ * 与 setApiKey 一样不刷新「设置最后修改时间」：搜索 key 不在同步白名单里。
+ */
+export const setSearchRetryApiKey = (apiKey: string | null) => {
+  const value = apiKey?.trim() || null
+  write(KEYS.searchRetryApiKey, value)
+  useSettings.setState({ searchRetryApiKey: value || builtinSearchApiKey() })
 }
 
 export const setSiderCollapsed = (siderCollapsed: boolean) => {

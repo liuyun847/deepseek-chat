@@ -290,6 +290,12 @@
     cursor: not-allowed;
   }
 
+  /* 模型不支持该能力：看起来是禁用态，但仍可点击（点击等于重新探测服务端） */
+  &.unavailable {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
   &.selected {
     background-color: var(--dsw-alias-button-ghost-active-fill);
     color: var(--dsw-alias-brand-text);

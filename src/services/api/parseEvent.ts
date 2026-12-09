@@ -48,6 +48,25 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
         signature: isOptionalString(value.signature) ? value.signature : undefined,
       } as OutputBlockStart
     case 'server_tool_use': {
+      // Anthropic 标准搜索工具（web_search_20250305）：name 是 web_search、没有 kind，
+      // 参数在 content_block_start 时还是空对象，由后续 input_json_delta 补齐（见 reply.ts）。
+      if (value.name === 'web_search') {
+        if (!isString(value.id)) {
+          return null
+        }
+        const input = isRecord(value.input) ? value.input : {}
+        return {
+          type: 'server_tool_use',
+          id: value.id,
+          name: 'web_search',
+          kind: 'search',
+          input: {
+            action: 'search',
+            queries: isString(input.query) ? [input.query] : [],
+          },
+          caller: { type: 'direct' },
+        } as OutputBlockStart
+      }
       const input = value.input
       if (
         !isString(value.id) ||
@@ -81,18 +100,19 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
       }
       break
     }
-    case 'web_search_tool_result':
+    case 'web_search_tool_result': {
+      // 标准搜索工具的结果块没有 kind：按普通搜索处理（其余字段与扩展工具一致）
+      const kind = value.kind === undefined ? 'search' : value.kind
       if (
         !isString(value.tool_use_id) ||
-        !['search', 'deep_search', 'image_search', 'deep_image_search'].includes(
-          value.kind as string
-        ) ||
+        !['search', 'deep_search', 'image_search', 'deep_image_search'].includes(kind as string) ||
         !Array.isArray(value.content)
       ) {
         return null
       }
       return {
         ...value,
+        kind,
         content: value.content.filter((item) => {
           if (!isRecord(item)) {
             return false
@@ -111,6 +131,7 @@ const readBlock = (value: unknown): OutputBlockStart | null => {
           )
         }),
       } as OutputBlockStart
+    }
     case 'web_fetch_tool_result': {
       const content = value.content
       if (
@@ -160,6 +181,9 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
       return isString(value.signature) ? (value as ContentBlockDelta) : null
     case 'citations_delta':
       return isCitation(value.citation) ? (value as ContentBlockDelta) : null
+    case 'input_json_delta':
+      // 标准搜索工具的参数是流式拼出来的，交给回复归并层累积
+      return isString(value.partial_json) ? (value as ContentBlockDelta) : null
     default:
       return null
   }

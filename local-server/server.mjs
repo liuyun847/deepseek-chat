@@ -53,6 +53,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { FetchToolError, fetchPageAsMarkdown } from './fetch-tool.mjs'
 
 /** 项目根目录（local-server/ 的上一级） */
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -428,6 +429,26 @@ const respondError = (req, res, status, type, message) => {
 }
 
 /**
+ * 回一段 JSON（200 之外的状态码用 respondError）。
+ *
+ * @param {import('node:http').IncomingMessage} req 请求（HEAD 时不写正文）
+ * @param {import('node:http').ServerResponse} res 响应
+ * @param {number} status HTTP 状态码
+ * @param {unknown} payload 可序列化的响应体
+ * @returns {void}
+ */
+const respondJson = (req, res, status, payload) => {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(body)),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+  res.end(req.method === 'HEAD' ? undefined : body)
+}
+
+/**
  * 回 413（请求体超限）。
  *
  * 必须先把响应完整写出去，再去收拾上游与客户端连接：先 destroy 会让 413 还没冲刷就
@@ -492,6 +513,58 @@ const isLoopbackAuthority = (host) => {
     ? value.slice(0, value.indexOf(']') + 1)
     : value.slice(0, value.includes(':') ? value.indexOf(':') : value.length)
   return LOOPBACK_HOSTS.has(name)
+}
+
+/* ────────────────────────── 匿名抓取 /tools/fetch ────────────────────────── */
+
+/** 抓取工具路由：GET /tools/fetch?url=… */
+const FETCH_TOOL_PATH = '/tools/fetch'
+
+/**
+ * 抓取工具：把 URL 抓成 Markdown 正文交给页面（模型不能声明服务端 read_url 工具时用它读链接）。
+ *
+ * 与代理路由同一套入口闸：Origin 必须同源、Host 必须回环 —— 这条路由会让本机去访问外部 URL，
+ * 只有本机页面能调用它，不能变成对外的开放代理。SSRF 的具体判定在 fetch-tool.mjs 里。
+ *
+ * @param {import('node:http').IncomingMessage} req 请求
+ * @param {import('node:http').ServerResponse} res 响应
+ * @returns {Promise<void>} 响应写完即返回
+ */
+const serveFetchTool = async (req, res) => {
+  const origin = req.headers.origin
+  if (!isSameOrigin(origin, req.headers.host) || !isLoopbackAuthority(req.headers.host)) {
+    log(
+      'warn',
+      '403 抓取工具被拒绝：Origin=' + String(origin) + ' Host=' + String(req.headers.host)
+    )
+    respondError(req, res, 403, 'cross_origin', '拒绝调用抓取工具：只服务本机页面')
+    return
+  }
+  if (req.method !== 'GET') {
+    respondError(req, res, 405, 'method_not_allowed', '抓取工具只接受 GET')
+    return
+  }
+  const target = new URL(req.url ?? FETCH_TOOL_PATH, 'http://127.0.0.1').searchParams.get('url')
+  const started = Date.now()
+  try {
+    const page = await fetchPageAsMarkdown(target ?? '')
+    const size = page.bytes + ' 字节，' + page.markdown.length + ' 字符'
+    const cut = page.truncated ? '，已截断' : ''
+    log('info', '抓取成功 ' + page.url + '（' + size + cut + '，' + (Date.now() - started) + 'ms）')
+    respondJson(req, res, 200, page)
+  } catch (error) {
+    if (error instanceof FetchToolError) {
+      log(
+        'warn',
+        '抓取被拒绝/失败（' + error.code + '）：' + String(target) + ' → ' + error.message
+      )
+      respondError(req, res, error.status, error.code, error.message)
+      return
+    }
+    log('error', '抓取工具异常：' + (error && error.stack ? error.stack : String(error)))
+    const reason = error instanceof Error ? error.message : String(error)
+    respondError(req, res, 502, 'fetch_failed', '抓取失败：' + reason)
+  }
 }
 
 /* ────────────────────────── 反向代理 ────────────────────────── */
@@ -1031,6 +1104,11 @@ const server = createServer((req, res) => {
   }
   if (urlPath === '/models') {
     proxyToUpstream(req, res, '/models' + search, apiKey)
+    return
+  }
+  // 匿名抓取：模型不能声明服务端 read_url 工具时，由本机代抓网页正文（SSRF 防护在 fetch-tool.mjs）
+  if (urlPath === FETCH_TOOL_PATH) {
+    void serveFetchTool(req, res)
     return
   }
   // 同源同步路由：/sync/api/state -> 同步服务的 /api/state（前缀整段换掉，其余原样）

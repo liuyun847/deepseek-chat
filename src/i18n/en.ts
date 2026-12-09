@@ -77,6 +77,19 @@ export const en = {
   completionServerBusyToast: 'Server busy, please try again later.',
   unknownError: 'Unknown error',
   replyRefused: "Sorry, that's beyond my current scope. Let's talk about something else.",
+  refusalBanner:
+    'The server flagged this answer as a refusal. The content may be incomplete or inaccurate.',
+  settingsRefusalSearchRetry: 'Retry refused answers with third-party search',
+  settingsRefusalSearchRetryDescription:
+    'When a refusal (stop_reason=refusal) is detected, search the web with a third-party provider and retry once as a new answer version. Each retry consumes 1 Tavily search credit. Failures are silent.',
+  settingsRefusalSearchRetryMissingKey:
+    'No third-party search key yet: fill it under Advanced below. The switch still works.',
+  settingsRefusalSearchRetryOn: 'On',
+  settingsRefusalSearchRetryOff: 'Off',
+  settingsRefusalSearchEndpoint: 'Third-party search endpoint',
+  settingsRefusalSearchKey: 'Third-party search key',
+  replyMaxTokensTruncated:
+    'The output reached the length limit and was truncated (use Continue to complete it).',
   messageThinkDuration: 'Thought for {count} second',
   messageThinkDurationPlural: 'Thought for {count} seconds',
   messageThinkStopped: 'Stopped',
@@ -153,6 +166,11 @@ export const en = {
   thinkingSwitch: 'DeepThink',
   deactivatedSearchTooltip: 'Search the web when necessary',
   search: 'Search',
+  searchUnavailableModel:
+    'This model has no server-side search. Click to retry, or switch to a model that supports it',
+  searchRetryProbe: 'Web search retried; it turns off again if the server still refuses',
+  searchFallbackNotice: 'Web search is off: this model does not support it',
+  systemDateNotice: 'Current date: {date} ({weekday}), timezone {zone}',
   uploadFile: 'Upload files',
   chatInputStopButtonTooltip: 'Stop',
   uploadMaxMBSize: 'File exceeds the size limit ({size} MB). Please adjust and try again.',

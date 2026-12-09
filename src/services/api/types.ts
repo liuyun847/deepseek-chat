@@ -72,8 +72,11 @@ export type ServerToolUseBlock = {
   type: 'server_tool_use'
   /** srvtoolu_{s|ds|rl|is|dis}_{序号}_{32 位 hex} */
   id: string
-  /** 文字搜索与图搜均为 deepseek_web_search；read_link 为 deepseek_read_url */
-  name: 'deepseek_web_search' | 'deepseek_read_url'
+  /**
+   * 文字搜索与图搜均为 deepseek_web_search；read_link 为 deepseek_read_url；
+   * 标准工具 web_search_20250305 的调用名是 web_search（解析时归一化为 search 类）
+   */
+  name: 'deepseek_web_search' | 'deepseek_read_url' | 'web_search'
   input: ServerToolInput
   caller: { type: 'direct' }
   kind: ServerToolKind
@@ -165,7 +168,11 @@ export type ServerToolUseBlockParam = Pick<
   'type' | 'id' | 'name' | 'input' | 'kind'
 >
 
-/** 接口接受的搜索结果块；历史搜索结果不回传 */
+/**
+ * 接口接受的搜索结果块。
+ * 标准搜索工具（web_search_20250305）的结果与调用成对回传，让下一轮仍能看到来源；
+ * 扩展工具（deepseek_web_search）的结果仍不回传。
+ */
 export type WebSearchToolResultBlockParam = WebSearchToolResultBlock
 
 /** 只回传 read_link 结果；成功时原样保留 signature，供服务端解密恢复网页上下文 */
@@ -197,14 +204,35 @@ export type DeepseekReadUrlTool = {
   name: 'deepseek_read_url'
 }
 
+/**
+ * Anthropic 标准的服务端搜索工具。
+ *
+ * DeepSeek 扩展工具（deepseek_web_search / deepseek_read_url）在部分模型上会被 400 拒绝，
+ * 而这两种标准类型在那些模型上仍然可用（实测 deepseek-v4-pro）。目前只用到搜索：
+ * 抓取在本应用里没有标准类型可用，改由本机服务 /tools/fetch 代抓。
+ */
+export type WebSearchStandardTool = {
+  type: 'web_search_20250305'
+  /** 客户端工具名，流里 server_tool_use.name 也是它 */
+  name: 'web_search'
+  /** 本轮最多搜几次，防止模型连搜 */
+  max_uses?: number
+}
+
 export type CreateMessageRequest = {
   model: ChatModel
   system: string
   messages: MessageParam[]
+  /**
+   * 本次响应的最大输出 token 数，含思考 token。
+   * 不传时服务端非思考模式按 8192 截停，长回答会被无声砍断；取值见
+   * services/models.ts 的 requestMaxTokens()（模型的 max_output_tokens，带封顶）。
+   */
+  max_tokens?: number
   thinking: { type: 'enabled' | 'disabled' }
   /** 仅开启思考时携带：thinking.type 决定开关，effort 只决定推理强度（low/high/max，默认 high） */
   output_config?: { effort: ReasoningEffort }
-  tools: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
+  tools: (DeepseekWebSearchTool | DeepseekReadUrlTool | WebSearchStandardTool)[]
   safety_check: { level: 'high' | 'low' }
   title?: { enabled: boolean }
 }

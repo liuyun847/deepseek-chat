@@ -44,6 +44,7 @@ import { HostSettings } from './HostSettings.js'
 import { SettingsSectionTitle } from './SettingsSection.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import { SyncSettings } from './SyncSettings.js'
+import { RefusalSearchSettings } from './RefusalSearchSettings.js'
 import { SystemPromptSettings } from './SystemPromptSettings.js'
 import styles from './Settings.module.css'
 
@@ -143,6 +144,7 @@ const SettingsContent = () => {
               <LocationSetting />
               <ModelSetting />
               <ReasoningEffortSetting />
+              <RefusalSearchSettings />
             </>
           ) : section === 'prompts' ? (
             <SystemPromptSettings />
