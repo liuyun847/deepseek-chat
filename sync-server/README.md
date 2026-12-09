@@ -118,7 +118,12 @@ local-server 后起时会看到证书并自动用 https 上游；local-server �
 
 ### 对局域网开放：`-Lan`（默认关闭）
 
-「自启只监听回环」这条不变：开机自启的 vbs 不带 `-Lan`。
+缺省是「只监听回环」：开机自启的 vbs 是**零参数**调用 `start.ps1`，所以任何一次手写的 `-Lan` /
+`-PublicHost` 都撑不过下一次登录。2026-11-21 的现场就是这样：手动切到 `-Lan -PublicHost
+192.168.124.10:7788` 之后一次重启，7788 又回到只监听 `127.0.0.1`，页面二维码退回
+`pair.reason=loopback`（手机连不上，只有本机能用）。要长期开放就写进本机配置文件
+`sync-server\host.config.json`（已 gitignore，见下面「本机配置」），别依赖命令行。
+
 手机要直连这个 HTTPS 端口（见「二维码配对串」一节）时才显式开放：
 
 | 参数 | 作用 |
@@ -150,6 +155,32 @@ New-Item -ItemType Directory -Force .secrets | Out-Null
 开机自启：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\deepseek-chat-sync.vbs` 调一次 `start.ps1`，
 日志在 `sync-server\logs\start.log`（启停结果）与 `logs\autostart.err.log`（那次隐藏运行的 stderr）。
 服务本身只往 stdout 写，start.ps1 刻意不重定向（否则长驻的 node 会占住自启的 stderr 文件，见 start.ps1 文件头）。
+
+### 本机配置：`host.config.json`（可选，不提交）
+
+`start.ps1` 启动时读 `sync-server\host.config.json`；文件不存在就全按默认（只监听回环）。
+它是给「开机自启也要带着这些参数」用的：vbs 零参数调用，写在命令行上的开关活不过一次重启。
+
+```json
+{
+  "lan": true,
+  "publicHost": "192.168.124.10:7788",
+  "tokenFile": ".secrets\\sync-token.txt"
+}
+```
+
+| 键 | 作用 | 省略时 |
+| --- | --- | --- |
+| `lan` | 等同 `-Lan`：监听 `0.0.0.0` + 必须有口令 | 只监听 `127.0.0.1` |
+| `publicHost` | 等同 `-PublicHost`：二维码里用的地址 | 由服务端枚举网卡 |
+| `tokenFile` | 口令文件：相对仓库根，或绝对路径 | `.secrets\sync-token.txt` |
+
+- **命令行仍然优先**：显式给了 `-Lan` / `-PublicHost` 就不让文件覆盖（按 `$PSBoundParameters` 判断）。
+- 文件读坏了不会拖死自启：退回默认参数，原因写进 `logs\start.log`（`lan` 只认真正的布尔，
+  但 `"false"` / `"no"` / `"0"` 这些字面量按 false 处理 —— 不能直接 `[bool]` 转型，那会把 `"false"` 当成 `$true`）。
+- 每次启动 `start.log` 记一行 `已读本机配置 …（lan=…，publicHost=…）`；看不到这行就是没读到文件。
+- **换网络后 `publicHost` 里的 IP 必须跟着改**（DHCP 漂移、换 Wi-Fi 都会变）：二维码里印的就是它，
+  不改的话手机扫出来会连一个已经不存在/别人的地址。改完 `stop.ps1` + `start.ps1` 生效。
 
 手动前台运行（能直接看到服务日志）：
 
@@ -303,9 +334,17 @@ curl -s -o NUL -w "%{http_code}\n" -H "Authorization: Bearer <口令>" http://12
 设了口令之后，`/api/*`（含 `/api/health`）一律要求 `Authorization: Bearer <口令>` 或
 `X-Sync-Token: <口令>`；口令不会出现在日志和响应体里，比对是定长的。
 
-> 客户端（网页版）目前**不发送口令**，所以开了 `SYNC_TOKEN` 之后网页端同步会收到 401。
-> 需要口令时请用 curl / 脚本访问；要让网页端也支持，得在 `src/services/sync/api.ts` 的请求里
-> 加 `Authorization` 头并在设置里存口令（尚未实现）。
+> 口令这条路是通的，两层凭证分工不同：
+>
+> - **设备令牌**由页面自己带：入组成功后每个请求都发 `Authorization: Bearer <设备令牌>`
+>   （`src/services/sync/api.ts:164-166`）。它只在有组、且服务端要设备鉴权时才有效。
+> - **主口令**由反代补齐：页面走本机反代（`http://127.0.0.1:7789/sync/api/*`，网页端的默认路径）时，
+>   请求里没有 `Authorization` / `X-Sync-Token` 就由反代补 `Bearer <主口令>`
+>   （`local-server/server.mjs:748-750`；口令读 `<仓库>\.secrets\sync-token.txt` 首行，读不到再退 `SYNC_TOKEN`）。
+>   所以 7788 开了主口令之后，网页端同步不会 401，用户也不用在哪里填口令。
+>   注意反代只在**它自己启动时**读一次口令（`local-server/server.mjs:122`），换了口令文件就要重启 7789。
+> - **直连 7788** 的客户端（curl / 脚本 / APK 手填地址）没有这层兜底：除 `/api/group`、`/api/group/join`、
+>   `/api/group/create` 三条开放路由外，其余 `/api/*`（含 `/api/health`）都要自己带主口令或设备令牌。
 
 ## 记录格式
 
