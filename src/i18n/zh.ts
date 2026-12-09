@@ -155,6 +155,7 @@ export const zh = {
   searchRetryProbe: '已重新尝试联网；若服务端仍不支持会自动关闭',
   searchFallbackNotice: '已关闭联网：当前模型不支持',
   systemDateNotice: '当前时间：{date}（{weekday}），时区 {zone}',
+  jumpToLatest: '跳到最新',
   uploadFile: '上传文件',
   chatInputStopButtonTooltip: '停止生成',
   uploadMaxMBSize: '单个文件大小超过限制（{size}MB），请调整后重试',

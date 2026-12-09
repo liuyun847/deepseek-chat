@@ -60,14 +60,18 @@ export const AssistantMessage = memo(function AssistantMessage({
     <div className={styles.message}>
       <ReplyArea message={message} view={view} streaming={streaming} hasResponse={!!responseText} />
       {answer ? (
-        <Markdown
-          className="ds-assistant-message-main-content"
-          content={answer.markdown}
-          loading={streaming}
-          cacheKey={message.id}
-          disableLink={false}
-          sources={view.sources}
-        />
+        // data-scroll-anchor：正在输出的正文，供消息列表判断「正文首行是否已贴到视口上边缘」
+        // data-answer-body：同一容器的稳定标记，流结束后还在，用来把阅读位置钉在原处
+        <div data-scroll-anchor={streaming ? '' : undefined} data-answer-body="">
+          <Markdown
+            className="ds-assistant-message-main-content"
+            content={answer.markdown}
+            loading={streaming}
+            cacheKey={message.id}
+            disableLink={false}
+            sources={view.sources}
+          />
+        </div>
       ) : null}
       {waiting ? (
         <div className={styles.waiting}>

@@ -4,6 +4,9 @@
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  /* 滚动位置由 MessageList 自己钉（思维链收起、窗口缩放都靠它补偿），
+     关掉浏览器自带的滚动锚定，免得两套补偿叠加导致位移翻倍 */
+  overflow-anchor: none;
   scrollbar-gutter: stable both-edges;
   scrollbar-color: var(--scroll-color) transparent;
 }
@@ -24,6 +27,7 @@
     flex-direction: column;
     min-height: 0;
     overflow-y: auto;
+    overflow-anchor: none;
     overscroll-behavior-y: contain;
     scrollbar-color: var(--scroll-color) transparent;
   }

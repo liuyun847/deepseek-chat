@@ -1,0 +1,47 @@
+/* 悬浮在输入框上方：绝对定位在输入区容器里，靠 bottom:100% 落在输入框上沿之外 */
+.button {
+  position: absolute;
+  right: 12px;
+  bottom: calc(100% + 10px);
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  /* 40px 桌面足够，移动端放大到 44px（触屏可靠点击尺寸） */
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background-color: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.12),
+    0 1px 2px rgba(0, 0, 0, 0.08);
+  cursor: pointer;
+  transition-property: background-color, border-color, transform;
+  transition-duration: 0.2s;
+
+  &:hover {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  &:active {
+    transform: scale(0.94);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--dsw-alias-brand-text);
+    outline-offset: 2px;
+  }
+}
+
+@media not all and (min-width: 768px) {
+  .button {
+    right: 8px;
+    bottom: calc(100% + 6px);
+    width: 44px;
+    height: 44px;
+  }
+}

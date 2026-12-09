@@ -1,6 +1,6 @@
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
-import { memo, useEffect, useState, type ReactNode } from 'react'
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   IconBrowseOutline16,
   IconBrowseWarningOutline16,
@@ -52,6 +52,8 @@ const useTicker = (active: boolean, interval: number) => {
  * 思考与工具步骤的时间线：
  * 开启深度思考时带可折叠的标题（正在思考 / 正在搜索 / 正在浏览网页 / 已思考（用时 N 秒））；
  * 未开启时只有工具步骤（如普通搜索的「已阅读 N 个网页」）。
+ * 折叠状态：正在输出时展开，正文输出结束后自动收起（历史消息默认收起），
+ * 用户手动开合过的这条不再自动折叠。
  */
 export const ReplyArea = memo(function ReplyArea({
   message,
@@ -65,7 +67,38 @@ export const ReplyArea = memo(function ReplyArea({
   hasResponse: boolean
 }) {
   useTranslate()
-  const [open, setOpen] = useState(true)
+  // 已完成的消息（历史记录）默认折叠，正在输出的那条保持展开
+  const [open, setOpen] = useState(streaming)
+  /** 用户手动开合过这条：此后不再自动折叠，尊重用户意图 */
+  const userToggledRef = useRef(false)
+  /** 当前的折叠是自动产生的：重新开始输出时再自动展开回去 */
+  const autoCollapsedRef = useRef(false)
+  const streamingRef = useRef(streaming)
+  useEffect(() => {
+    const wasStreaming = streamingRef.current
+    streamingRef.current = streaming
+    if (wasStreaming === streaming) {
+      return
+    }
+    if (streaming) {
+      // 续写 / 重新生成沿用同一条消息：自动折叠过的展开回去，用户自己收起的不动
+      if (autoCollapsedRef.current && !userToggledRef.current) {
+        autoCollapsedRef.current = false
+        setOpen(true)
+      }
+      return
+    }
+    // 正文输出结束：思维链收成「已思考（用时 N 秒）」折叠条，点开仍能看
+    if (!userToggledRef.current) {
+      autoCollapsedRef.current = true
+      setOpen(false)
+    }
+  }, [streaming])
+  const toggleOpen = () => {
+    userToggledRef.current = true
+    autoCollapsedRef.current = false
+    setOpen((value) => !value)
+  }
   const titleActive = streaming && !hasResponse
   useTicker(titleActive, 1000)
   if (view.steps.length === 0 && !(message.thinking && streaming)) {
@@ -78,7 +111,7 @@ export const ReplyArea = memo(function ReplyArea({
   return (
     <div className={styles.area}>
       {title ? (
-        <div className={styles.title} onClick={() => setOpen((value) => !value)}>
+        <div className={styles.title} onClick={toggleOpen}>
           <span className={clsx(styles.titleIcon, stopped && styles.stoppedIcon)}>
             <IconThinkOutline16 />
           </span>

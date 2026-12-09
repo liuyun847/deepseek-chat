@@ -171,6 +171,7 @@ export const en = {
   searchRetryProbe: 'Web search retried; it turns off again if the server still refuses',
   searchFallbackNotice: 'Web search is off: this model does not support it',
   systemDateNotice: 'Current date: {date} ({weekday}), timezone {zone}',
+  jumpToLatest: 'Jump to latest',
   uploadFile: 'Upload files',
   chatInputStopButtonTooltip: 'Stop',
   uploadMaxMBSize: 'File exceeds the size limit ({size} MB). Please adjust and try again.',
