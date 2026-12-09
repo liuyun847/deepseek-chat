@@ -15,6 +15,7 @@ import {
   createInvite,
   fetchGroup,
   joinGroup,
+  probeDeviceToken,
   resolveServerUrl,
   revokeDevice,
   sameOriginServer,
@@ -30,30 +31,29 @@ import {
   readSyncTlsPin,
   syncTlsPinAvailable,
   writeSyncTlsPin,
+  writeSyncTlsPinFor,
 } from '../../services/sync/tls.js'
 import { copyText } from '../../utils/clipboard.js'
-import {
-  prepareFirstSync,
-  refreshLastSync,
-  runSync,
-  testConnection,
-  useSync,
-  type FirstSyncPreview,
-} from '../../services/sync/engine.js'
+import { refreshLastSync, testConnection, useSync } from '../../services/sync/engine.js'
 import type { LastSyncInfo } from '../../services/sync/snapshots.js'
 import { Button } from '../base/Button.js'
-import { Modal } from '../base/Modal.js'
 import { PairQr } from './PairQr.js'
+import { SettingsAdvanced } from './SettingsSection.js'
 import { PairScan } from './PairScan.js'
 import { Select } from '../base/Select.js'
 import styles from './Settings.module.css'
 import syncStyles from './SyncSettings.module.css'
 
-/** 一行提示：普通说明或错误（红色） */
-type Status = { text: string; error?: boolean } | null
+/** 一行提示：普通说明或错误（红色）；「手机主机」面板复用这一份类型 */
+export type Status = { text: string; error?: boolean } | null
 
-/** 设置行：左侧label与说明，右侧操作区，与其它设置页保持一致 */
-const Row = ({
+/**
+ * 设置行：左侧 label 与说明，右侧操作区，与其它设置页保持一致。
+ *
+ * 导出给「手机主机」面板复用：两份 Row 看着一样，但 status 与 description 的优先级、
+ * 错误色的类名很容易各改各的，改多了两个面板就不像一个界面了。
+ */
+export const Row = ({
   label,
   htmlFor,
   description,
@@ -116,12 +116,12 @@ const useLastSyncText = (info: LastSyncInfo | null): string => {
 }
 
 /**
- * 多端同步设置：服务地址、设备名、测试连接、立即同步、上次同步结果。
+ * 多端同步设置：服务地址、设备名、测试连接、上次同步结果（同步本身是自动的，见 sync/auto.ts）。
  *
  * 地址可以留空：页面由本机服务（local-server/）托管时，留空即走同源反代 /sync/api，
  * 由它转到 127.0.0.1:7788 —— 浏览器零配置就能看到手机同步来的会话。填了地址则按填的连。
  *
- * 首次同步（本机从没同步过且远端已有记录）先弹确认，写清是「逐条合并」而不是整库覆盖。
+ * 合并是「逐条合并」而不是整库覆盖：两边独有的都会保留，删除不会被拉回来（墓碑）。
  */
 export const SyncSettings = () => {
   const t = useTranslate()
@@ -138,13 +138,13 @@ export const SyncSettings = () => {
   const [deviceName, setDeviceName] = useState(() => useSettings.getState().syncDeviceName)
   const [testStatus, setTestStatus] = useState<Status>(null)
   const [actionStatus, setActionStatus] = useState<Status>(null)
-  const [preview, setPreview] = useState<FirstSyncPreview | null>(null)
-  const [working, setWorking] = useState(false)
   const syncDeviceId = useSettings((state) => state.syncDeviceId)
   const groupId = useSettings((state) => state.syncGroupId)
   const groupToken = useSettings((state) => state.syncGroupToken)
   const groupEpoch = useSettings((state) => state.syncGroupEpoch)
   const [group, setGroup] = useState<GroupInfo | null>(null)
+  /** 本机设备令牌被服务端明确拒绝（401/403）：存着令牌不等于服务端还认它 */
+  const [tokenRejected, setTokenRejected] = useState(false)
   const [invite, setInvite] = useState<InviteInfo | null>(null)
   /** 二维码内容：服务端在 create/invite 的响应里给，跟着 invite 一起生灭 */
   const [pair, setPair] = useState<PairInfo | null>(null)
@@ -156,7 +156,12 @@ export const SyncSettings = () => {
   const [hostTarget, setHostTarget] = useState('')
   /** 服务端自报的证书指纹；HTTP 模式或还没连上时为 null */
   const [serverFingerprint, setServerFingerprint] = useState<string | null>(null)
-  /** 本机（安卓壳）已固定的指纹；浏览器里恒为空串 */
+  /**
+   * 本机（安卓壳）为「当前服务地址」固定的指纹；浏览器里恒为空串。
+   *
+   * 阶段 4 起指纹按目标地址分开存（本机可能一边当主机、一边连电脑 7788），
+   * 所以这里读的是「这个地址那一格」，查不到才回落到旧的单槽。
+   */
   const [pinnedFingerprint, setPinnedFingerprint] = useState(() => readSyncTlsPin())
   const [fingerprintInput, setFingerprintInput] = useState('')
   const [fingerprintStatus, setFingerprintStatus] = useState<Status>(null)
@@ -182,7 +187,7 @@ export const SyncSettings = () => {
       : effectiveServer
         ? null
         : t('syncNeedsServer')
-  const disabled = disabledReason !== null || busy !== null || working
+  const disabled = disabledReason !== null || busy !== null
   const lastText = useLastSyncText(last)
   /**
    * 要连的是 HTTPS、本机是安卓壳、但还没固定证书指纹。
@@ -191,6 +196,11 @@ export const SyncSettings = () => {
    */
   const tlsPinBlocked =
     (effectiveServer ?? '').startsWith('https://') && pinSupported && !pinnedFingerprint
+
+  // 服务地址一改，显示的那一格指纹也跟着换（多 pin 槽：每个地址各存一份）
+  useEffect(() => {
+    setPinnedFingerprint(readSyncTlsPin(effectiveServer ?? undefined))
+  }, [effectiveServer])
 
   // 打开设置时读一次服务端的组信息；已加入组但服务端没有组时保持 null，提示重新配对
   useEffect(() => {
@@ -211,6 +221,30 @@ export const SyncSettings = () => {
       cancelled = true
     }
   }, [effectiveServer, groupId])
+
+  /**
+   * 令牌还算不算数。
+   *
+   * GET /api/group 是公开路由，所以「读到组」不等于「本机是成员」：换组、重装、从备份
+   * 复原 group.json 都会留下「组成员里有本机 id、令牌却早已作废」的状态，那台设备每次
+   * 同步只会拿到 401。只有本机确实存着令牌时才多打这一个请求（读一次 /api/state，
+   * 与同步同一个判据）；连接失败等没有结论的情况不改判，交给组面板里的「刷新组信息」。
+   */
+  useEffect(() => {
+    if (!effectiveServer || !groupToken) {
+      setTokenRejected(false)
+      return
+    }
+    let cancelled = false
+    void probeDeviceToken(effectiveServer, groupToken).then((ok) => {
+      if (!cancelled && ok !== null) {
+        setTokenRejected(!ok)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [effectiveServer, groupToken])
 
   // 默认把「更换主机」的目标选成第一个可当主机的其它设备
   useEffect(() => {
@@ -378,27 +412,40 @@ export const SyncSettings = () => {
     }
   }
 
+  /**
+   * 退出组 = 只清本机身份，不动服务端的组。
+   * 因此**不能**把 group 置空：组还在服务端，界面该回到「加入组 / 扫码配对」，
+   * 而不是显示「创建组」去撞一个必然 409 的请求。
+   */
   const onLeaveGroup = () => {
     clearSyncGroup()
-    setGroup(null)
+    setTokenRejected(false)
     setInvite(null)
     setPair(null)
     setPairCopyStatus(null)
     setGroupStatus(null)
   }
 
-  /** 把指纹固定到本机（写进原生 SharedPreferences；浏览器里静默跳过） */
+  /**
+   * 把指纹固定到本机（写进原生 SharedPreferences；浏览器里静默跳过）。
+   *
+   * 有服务地址时写「这个地址那一格」（多 pin 槽），没地址才写旧的默认槽 ——
+   * 否则「本机当主机」和「连电脑 7788」会互相覆盖同一个槽。
+   */
   const pinFingerprint = (value: string) => {
     // 没有桥（浏览器里）时按钮本来就不渲染，这里再兜一层：给「浏览器没有固定能力」而不是格式错误
     if (!pinSupported) {
       setFingerprintStatus({ text: t('syncTlsBrowserHint') })
       return false
     }
-    if (!writeSyncTlsPin(value)) {
+    const saved = effectiveServer
+      ? writeSyncTlsPinFor(effectiveServer, value)
+      : writeSyncTlsPin(value)
+    if (!saved) {
       setFingerprintStatus({ text: t('syncTlsPinInvalid'), error: true })
       return false
     }
-    setPinnedFingerprint(readSyncTlsPin())
+    setPinnedFingerprint(readSyncTlsPin(effectiveServer ?? undefined))
     setFingerprintStatus({ text: t('syncTlsPinSaved') })
     return true
   }
@@ -414,8 +461,27 @@ export const SyncSettings = () => {
     }
   }
 
+  /**
+   * 清除当前地址的指纹。
+   *
+   * 先把「这个地址那一格」清掉；清完如果还读得到指纹，说明命中的是旧的默认槽
+   * （升级前只有一个槽），把它也清掉 —— 界面上只有一行，点「清除」就该让这一行变空。
+   */
   const onClearFingerprint = () => {
-    pinFingerprint('')
+    if (!pinSupported) {
+      setFingerprintStatus({ text: t('syncTlsBrowserHint') })
+      return
+    }
+    if (effectiveServer) {
+      writeSyncTlsPinFor(effectiveServer, '')
+      if (readSyncTlsPin(effectiveServer)) {
+        writeSyncTlsPin('')
+      }
+    } else {
+      writeSyncTlsPin('')
+    }
+    setPinnedFingerprint(readSyncTlsPin(effectiveServer ?? undefined))
+    setFingerprintStatus({ text: t('syncTlsPinSaved') })
   }
 
   /** 复制服务端上报的指纹（没有时退回复制本机已固定的那份） */
@@ -460,15 +526,20 @@ export const SyncSettings = () => {
    * @throws SyncError 等异常原样抛给 PairScan 显示（不吞）
    */
   const onPair = async (parsed: ParsedPair) => {
-    // ① 先写证书指纹：WebView 在 TLS 握手阶段就拒自签证书，写晚了第一下必然失败（见设计 6.2）
-    if (parsed.fingerprint && pinSupported && !writeSyncTlsPin(parsed.fingerprint)) {
+    // ① 先写证书指纹：WebView 在 TLS 握手阶段就拒自签证书，写晚了第一下必然失败（见设计 6.2）。
+    //    写到「这台主机那个地址」那一格（多 pin 槽）：本机可能同时连着自己开的主机 + 电脑
+    if (
+      parsed.fingerprint &&
+      pinSupported &&
+      !writeSyncTlsPinFor(parsed.serverUrl, parsed.fingerprint)
+    ) {
       throw new Error(t('syncTlsPinInvalid'))
     }
     setSyncDeviceName(deviceName)
     setJoinCode(parsed.code)
     if (parsed.fingerprint) {
       setServerFingerprint(parsed.fingerprint)
-      setPinnedFingerprint(readSyncTlsPin())
+      setPinnedFingerprint(readSyncTlsPin(parsed.serverUrl))
     }
     // ② 再入组（用串里给的地址，不依赖「服务地址」输入框——那个框此刻还没回填）
     const result = await joinGroup(parsed.serverUrl, {
@@ -511,41 +582,27 @@ export const SyncSettings = () => {
     }
   }
 
-  /** 真正跑一次同步；失败只更新行内提示，另有一行「上次同步」记录历史 */
-  const run = async () => {
-    setPreview(null)
-    setActionStatus(null)
-    setWorking(true)
-    try {
-      await runSync()
-    } catch (error) {
-      setActionStatus({ text: describe(error), error: true })
-    } finally {
-      setWorking(false)
-    }
-  }
+  // 同步已改成自动（见 services/sync/auto.ts）：启动、本地改动防抖、定时轮询、回前台各跑一次。
+  // 页面上那个手动「立即同步」按钮已经删掉 —— 它只是自动同步的兜底，留着反而让人以为
+  // 「不通」是按钮的问题；现在的状态展示全在「上次同步」那一行。
 
-  /** 首次同步先算一遍「远端有什么」，有内容就弹确认，避免用户盲等 */
-  const onSync = async () => {
-    commit()
-    setActionStatus(null)
-    setWorking(true)
-    try {
-      const pending = await prepareFirstSync()
-      if (pending) {
-        setPreview(pending)
-        return
-      }
-      await runSync()
-    } catch (error) {
-      setActionStatus({ text: describe(error), error: true })
-    } finally {
-      setWorking(false)
-    }
-  }
-
-  const hostName =
-    group?.devices.find((device) => device.id === group.hostDeviceId)?.name ?? '—'
+  /**
+   * 本机是不是这个组的成员 —— 四条都成立才算：
+   * ① 服务端有组；② 本机存着该组的设备令牌；③ 组成员里有本机的设备 id；④ 令牌没被服务端拒绝。
+   *
+   * 判据不能只看「服务端有没有组」：否则从没加入过的设备一打开设置就只剩组面板，
+   * 「加入组 / 扫码配对」两个入口被顶掉，这台设备再也加入不了（缺陷 F1）。
+   * 反过来，令牌失效（401）时必须归到「未加入」，否则那台设备只会对着组面板一直同步失败。
+   */
+  const joined = Boolean(
+    group &&
+      groupToken &&
+      !tokenRejected &&
+      group.devices.some((device) => device.id === syncDeviceId)
+  )
+  /** 服务端有组但本机没加入（含令牌失效）：显示加入组 + 扫码配对 */
+  const joinable = !joined && group !== null
+  const hostName = group?.devices.find((device) => device.id === group.hostDeviceId)?.name ?? '—'
   const isHost = group?.hostDeviceId === syncDeviceId
   const hostOptions =
     group?.devices
@@ -553,132 +610,136 @@ export const SyncSettings = () => {
       .map((device) => ({ value: device.id, label: device.name })) ?? []
 
   return (
-    <div className={syncStyles.sync}>
-      <Row
-        label={t('syncServerLabel')}
-        htmlFor={serverId}
-        description={
-          server.trim() || !sameOrigin
-            ? t('syncServerDescription')
-            : t('syncServerSameOrigin', { url: sameOrigin })
-        }
-        status={testStatus}
-        action={
-          <div className={syncStyles.field}>
-            <input
-              id={serverId}
-              className={syncStyles.input}
-              value={server}
-              placeholder={t('syncServerPlaceholder')}
-              spellCheck={false}
-              autoComplete="off"
-              onChange={(event) => setServer(event.target.value)}
-              onBlur={commit}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !disabled) {
-                  void onTest()
-                }
-              }}
-            />
-            <Button
-              variant="outlined"
-              size="m"
-              className={styles.cellButton}
-              disabled={disabled}
-              onClick={() => void onTest()}
-            >
-              {t(busy === 'test' ? 'syncTesting' : 'syncTest')}
-            </Button>
-          </div>
-        }
-      />
-      <Row
-        className={syncStyles.groupRow}
-        label={t('syncTlsLabel')}
-        description={t('syncTlsDescription')}
-        status={
-          fingerprintStatus ??
-          (tlsPinBlocked ? { text: t('syncTlsPinMissingHint'), error: true } : null)
-        }
-        action={
-          <div className={syncStyles.groupPanel}>
+    <div className={syncStyles.sync} data-ds-sync-panel>
+      {/* 服务地址与证书指纹属于「配错就整片不可用」的技术细节：同源默认配置下用户用不到，
+          收进「高级」。日常要看的是下面设备名、同步组与上次同步。 */}
+      <SettingsAdvanced>
+        <Row
+          label={t('syncServerLabel')}
+          htmlFor={serverId}
+          description={
+            server.trim() || !sameOrigin
+              ? t('syncServerDescription')
+              : t('syncServerSameOrigin', { url: sameOrigin })
+          }
+          status={testStatus}
+          action={
             <div className={syncStyles.field}>
-              <span className={syncStyles.fingerprintLabel}>{t('syncTlsServerFingerprint')}</span>
-              <code className={syncStyles.fingerprint} data-ds-fingerprint>
-                {serverFingerprint ?? t('syncTlsServerFingerprintUnknown')}
-              </code>
+              <input
+                id={serverId}
+                className={syncStyles.input}
+                value={server}
+                placeholder={t('syncServerPlaceholder')}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => setServer(event.target.value)}
+                onBlur={commit}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !disabled) {
+                    void onTest()
+                  }
+                }}
+              />
               <Button
                 variant="outlined"
                 size="m"
                 className={styles.cellButton}
-                disabled={!serverFingerprint && !pinnedFingerprint}
-                onClick={onCopyFingerprint}
+                disabled={disabled}
+                onClick={() => void onTest()}
               >
-                {t('syncTlsCopy')}
+                {t(busy === 'test' ? 'syncTesting' : 'syncTest')}
               </Button>
             </div>
-            {pinSupported ? (
-              <>
-                <div className={syncStyles.field}>
-                  <span className={syncStyles.fingerprintLabel}>{t('syncTlsPinned')}</span>
-                  <code className={syncStyles.fingerprint} data-ds-pin>
-                    {pinnedFingerprint || t('syncTlsPinnedNone')}
-                  </code>
-                  {pinnedFingerprint ? (
+          }
+        />
+        <Row
+          className={syncStyles.groupRow}
+          label={t('syncTlsLabel')}
+          description={t('syncTlsDescription')}
+          status={
+            fingerprintStatus ??
+            (tlsPinBlocked ? { text: t('syncTlsPinMissingHint'), error: true } : null)
+          }
+          action={
+            <div className={syncStyles.groupPanel}>
+              <div className={syncStyles.field}>
+                <span className={syncStyles.fingerprintLabel}>{t('syncTlsServerFingerprint')}</span>
+                <code className={syncStyles.fingerprint} data-ds-fingerprint>
+                  {serverFingerprint ?? t('syncTlsServerFingerprintUnknown')}
+                </code>
+                <Button
+                  variant="outlined"
+                  size="m"
+                  className={styles.cellButton}
+                  disabled={!serverFingerprint && !pinnedFingerprint}
+                  onClick={onCopyFingerprint}
+                >
+                  {t('syncTlsCopy')}
+                </Button>
+              </div>
+              {pinSupported ? (
+                <>
+                  <div className={syncStyles.field}>
+                    <span className={syncStyles.fingerprintLabel}>{t('syncTlsPinned')}</span>
+                    <code className={syncStyles.fingerprint} data-ds-pin>
+                      {pinnedFingerprint || t('syncTlsPinnedNone')}
+                    </code>
+                    {pinnedFingerprint ? (
+                      <Button
+                        variant="outlined"
+                        size="m"
+                        className={styles.cellButton}
+                        onClick={onClearFingerprint}
+                      >
+                        {t('syncTlsPinClear')}
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div className={syncStyles.field}>
+                    <input
+                      className={syncStyles.input}
+                      value={fingerprintInput}
+                      placeholder={t('syncTlsPinPlaceholder')}
+                      spellCheck={false}
+                      autoComplete="off"
+                      maxLength={80}
+                      onChange={(event) => setFingerprintInput(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          onSaveFingerprint()
+                        }
+                      }}
+                    />
+                    <Button
+                      size="m"
+                      className={styles.cellButton}
+                      disabled={!fingerprintInput.trim()}
+                      onClick={onSaveFingerprint}
+                    >
+                      {t('syncTlsPinSave')}
+                    </Button>
                     <Button
                       variant="outlined"
                       size="m"
                       className={styles.cellButton}
-                      onClick={onClearFingerprint}
+                      disabled={!serverFingerprint || serverFingerprint === pinnedFingerprint}
+                      onClick={() => {
+                        if (serverFingerprint) {
+                          pinFingerprint(serverFingerprint)
+                        }
+                      }}
                     >
-                      {t('syncTlsPinClear')}
+                      {t('syncTlsPinUseServer')}
                     </Button>
-                  ) : null}
-                </div>
-                <div className={syncStyles.field}>
-                  <input
-                    className={syncStyles.input}
-                    value={fingerprintInput}
-                    placeholder={t('syncTlsPinPlaceholder')}
-                    spellCheck={false}
-                    autoComplete="off"
-                    maxLength={80}
-                    onChange={(event) => setFingerprintInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        onSaveFingerprint()
-                      }
-                    }}
-                  />
-                  <Button
-                    size="m"
-                    className={styles.cellButton}
-                    disabled={!fingerprintInput.trim()}
-                    onClick={onSaveFingerprint}
-                  >
-                    {t('syncTlsPinSave')}
-                  </Button>
-                  <Button
-                    variant="outlined"
-                    size="m"
-                    className={styles.cellButton}
-                    disabled={!serverFingerprint || serverFingerprint === pinnedFingerprint}
-                    onClick={() => {
-                      if (serverFingerprint) {
-                        pinFingerprint(serverFingerprint)
-                      }
-                    }}
-                  >
-                    {t('syncTlsPinUseServer')}
-                  </Button>
-                </div>
-              </>
-            ) : (
-              <div className={syncStyles.hint}>{t('syncTlsBrowserHint')}</div>
-            )}
-          </div>
-        }
-      />
+                  </div>
+                </>
+              ) : (
+                <div className={syncStyles.hint}>{t('syncTlsBrowserHint')}</div>
+              )}
+            </div>
+          }
+        />
+      </SettingsAdvanced>
       <Row
         label={t('syncDeviceLabel')}
         htmlFor={deviceId}
@@ -700,17 +761,24 @@ export const SyncSettings = () => {
         className={syncStyles.groupRow}
         label={t('syncGroupLabel')}
         description={
-          group ? `${group.groupName} · ${group.groupId}` : t('syncGroupDescription')
+          joined
+            ? `${group?.groupName} · ${group?.groupId}`
+            : joinable
+              ? t('syncGroupExistsElsewhere', {
+                  host: hostName,
+                  count: group?.devices.length ?? 0,
+                })
+              : t('syncGroupDescription')
         }
         status={
           groupStatus ??
-          (groupId && !groupToken
-            ? { text: t('syncGroupTokenMissing'), error: true }
+          (joinable && groupToken && tokenRejected
+            ? { text: t('syncGroupTokenRejected'), error: true }
             : null)
         }
         action={
-          group ? (
-            <div className={syncStyles.groupPanel}>
+          joined && group ? (
+            <div className={syncStyles.groupPanel} data-ds-group-mode="member">
               <div className={syncStyles.groupMeta}>
                 <span>
                   {t('syncGroupHost')}: {hostName}
@@ -816,10 +884,10 @@ export const SyncSettings = () => {
               </div>
               <div className={syncStyles.hint}>{t('syncGroupChangeHostHint')}</div>
             </div>
-          ) : (
-            <div className={syncStyles.groupPanel}>
-              {/* 扫码/粘贴配对串就放在建组与手填码这一行上面：它是「被邀请的那一端」的入口，
-                  与右边电脑侧的二维码卡片正好是同一件事的两面 */}
+          ) : joinable ? (
+            /* 服务端已有组、本机还没加入（含令牌失效）：给「加入组」与「扫码配对」两个入口。
+               扫码/粘贴串放在填码上面，与电脑侧的二维码卡片正好是同一件事的两面。 */
+            <div className={syncStyles.groupPanel} data-ds-group-mode="join">
               <PairScan
                 pinSupported={pinSupported}
                 describe={describe}
@@ -827,14 +895,6 @@ export const SyncSettings = () => {
                 onPair={onPair}
               />
               <div className={syncStyles.field}>
-                <Button
-                  size="m"
-                  className={styles.cellButton}
-                  disabled={groupBusy || !effectiveServer}
-                  onClick={() => void onCreateGroup()}
-                >
-                  {t('syncGroupCreate')}
-                </Button>
                 <input
                   className={syncStyles.input}
                   value={joinCode}
@@ -860,78 +920,42 @@ export const SyncSettings = () => {
                 </Button>
               </div>
             </div>
+          ) : (
+            /* 服务端还没有组：这时只能建组（配对码要等第一台建完之后才有）。
+               扫码/粘贴串留着 —— 它可能指向另一台已经建好组的服务。 */
+            <div className={syncStyles.groupPanel} data-ds-group-mode="create">
+              <PairScan
+                pinSupported={pinSupported}
+                describe={describe}
+                busy={groupBusy}
+                onPair={onPair}
+              />
+              <div className={syncStyles.field}>
+                <Button
+                  size="m"
+                  className={styles.cellButton}
+                  disabled={groupBusy || !effectiveServer}
+                  onClick={() => void onCreateGroup()}
+                >
+                  {t('syncGroupCreate')}
+                </Button>
+              </div>
+            </div>
           )
         }
       />
-      <Row
-        label={t('syncNow')}
-        description={t('syncDescription')}
-        status={actionStatus ?? (disabledReason ? { text: disabledReason } : null)}
-        action={
-          <Button
-            size="m"
-            className={styles.cellButton}
-            disabled={disabled}
-            onClick={() => void onSync()}
-          >
-            {t(busy === 'sync' || working ? 'syncRunning' : 'syncNow')}
-          </Button>
-        }
-      />
+      {(actionStatus ?? disabledReason) ? (
+        <Row
+          label={t('syncAutoLabel')}
+          description={t('syncAutoDescription')}
+          status={actionStatus ?? (disabledReason ? { text: disabledReason } : null)}
+          action={null}
+        />
+      ) : null}
       <div className={clsx(styles.cell, syncStyles.summary)}>
         <div className={styles.description}>{lastText}</div>
         <div className={styles.description}>{t('syncAttachmentsNote')}</div>
       </div>
-      {preview ? (
-        <FirstSyncConfirm
-          preview={preview}
-          onCancel={() => setPreview(null)}
-          onConfirm={() => void run()}
-        />
-      ) : null}
     </div>
   )
 }
-
-/** 首次同步确认：写清是逐条合并、两边独有的都会保留、删除不会被拉回来 */
-const FirstSyncConfirm = ({
-  preview,
-  onCancel,
-  onConfirm,
-}: {
-  preview: FirstSyncPreview
-  onCancel: () => void
-  onConfirm: () => void
-}) => {
-  const t = useTranslate()
-  return (
-    <Modal
-      title={t('syncFirstConfirmTitle')}
-      className={styles.importConfirm}
-      onClose={onCancel}
-      footer={
-        <div className={styles.deleteActions}>
-          <Button variant="outlined" autoFocus onClick={onCancel}>
-            {t('cancel')}
-          </Button>
-          <Button onClick={onConfirm}>{t('syncFirstConfirmStart')}</Button>
-        </div>
-      }
-    >
-      <div className={syncStyles.confirm}>
-        <div className={styles.description}>{preview.server}</div>
-        <div>
-          {t('syncFirstConfirmSummary', {
-            remoteSessions: preview.remoteSessions,
-            remoteMessages: preview.remoteMessages,
-            localSessions: preview.localSessions,
-            localMessages: preview.localMessages,
-          })}
-        </div>
-        <div>{t('syncFirstConfirmMerge')}</div>
-        <div>{t('syncFirstConfirmTombstone')}</div>
-      </div>
-    </Modal>
-  )
-}
-

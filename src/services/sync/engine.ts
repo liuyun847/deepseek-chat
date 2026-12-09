@@ -19,9 +19,10 @@ import {
   collapseDeletedSessions,
   planMerge,
   recordsToSnapshots,
+  selectPulledRecords,
 } from './merge.js'
 import { applyPulledLocalRecords, readLocalSyncExtras } from './local.js'
-import { compareRecords, MAX_SYNC_BYTES, recordKey, type SyncRecord } from './protocol.js'
+import { MAX_SYNC_BYTES, recordKey, type SyncRecord } from './protocol.js'
 import { readSyncTlsPin, syncTlsPinAvailable } from './tls.js'
 import { loadLastSync, loadSnapshots, saveLastSync, saveSnapshots, type LastSyncInfo } from './snapshots.js'
 
@@ -50,7 +51,8 @@ export const useSync = create<SyncState>(() => ({ busy: null, last: null }))
  * @throws SyncError('syncErrorTlsPinMissing') https + 安卓壳 + 本机没有指纹
  */
 const assertSyncTlsPin = (server: string): void => {
-  if (!server.startsWith('https://') || !syncTlsPinAvailable() || readSyncTlsPin()) {
+  // 按目标地址取指纹：本机可能同时固定了「自己开的主机」和「电脑 7788」两张证书
+  if (!server.startsWith('https://') || !syncTlsPinAvailable() || readSyncTlsPin(server)) {
     return
   }
   throw new SyncError('syncErrorTlsPinMissing')
@@ -250,18 +252,8 @@ export const runSync = async (): Promise<LastSyncInfo> => {
     }
     collapseDeletedSessions(finalRecords)
 
-    const pulled: SyncRecord[] = []
-    for (const [key, record] of finalRecords) {
-      const local = built.records.get(key)
-      if (
-        !local ||
-        compareRecords(record, local) > 0 ||
-        // 会话删除会把它名下的消息墓碑化，此时墓碑的时间戳可能比本地活记录更旧，仍要落地
-        (record.deletedAt != null && local.deletedAt == null)
-      ) {
-        pulled.push(record)
-      }
-    }
+    // 挑选规则与「手机当主机」那条链路共用同一份（见 merge.ts 的 selectPulledRecords）
+    const pulled = selectPulledRecords(finalRecords, built.records)
 
     const applied = applyPulledRecords(sessions, pulled)
     for (const session of applied.upserts) {

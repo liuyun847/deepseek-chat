@@ -1,0 +1,25 @@
+/**
+ * 「手机主机」设置页的补充样式。
+ *
+ * 其余全部复用 SyncSettings.module.css（field / input / fingerprint / fingerprintLabel /
+ * memberList / member / memberName / badge / memberRemove / groupMeta / groupPanel / hint）
+ * 与 Settings.module.css（cell / row / text / label / description / error / cellButton）。
+ * 这里只放「同一个 .input 在不同行里该有多宽」这类共享类解决不了的差异 —— 两份面板各写
+ * 一套行样式，迟早会漂移。
+ *
+ * 为什么用「父元素 > input」而不是给 input 再加一个类：两个 CSS Module 的类名进同一张
+ * 样式表时，先后顺序由打包时的模块顺序决定，同特异度（.input 与 .portInput 都是 0,1,0）
+ * 谁赢说不准。带父元素的组合选择器是 (0,1,1)，稳赢共享的 .input，与加载顺序无关。
+ */
+
+/** 端口：最多 5 位数字，收窄到 96px，右侧「保存」才不会被挤到下一行 */
+.portField > input {
+  flex: 0 1 96px;
+  max-width: 96px;
+}
+
+/** 组名与主口令：比端口宽，但也要给右侧按钮留出位置（窄屏下 .field 会换行） */
+.mediumField > input {
+  flex: 1 1 160px;
+  max-width: 200px;
+}

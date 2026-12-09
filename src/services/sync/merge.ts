@@ -63,6 +63,38 @@ export const planMerge = (
 }
 
 /**
+ * 从「合并后的权威全量」里挑出要落地到本机的记录。
+ *
+ * 判据（engine.runSync 与 localHost.runLocalHostSync 共用这一份，避免两条同步链路
+ * 悄悄长出两套略有差异的规则）：
+ *  - 本机没有这条 → 要落地（另一台设备的独有记录）；
+ *  - 合并后那份比本机新 → 要落地（对端改过，或撞车时对端 tie-break 赢）；
+ *  - 合并后是墓碑、本机还是活记录 → 要落地。这一条不能只看时间戳：会话删除时它名下的
+ *    消息会被连带墓碑化，墓碑的时间戳可能比本机那条活记录**更旧**，只比时间就会漏掉删除。
+ *
+ * @param final 合并后的权威全量（key 为 kind:id）
+ * @param local 本次由本机内容构建出来的记录表
+ * @returns 要应用到本机的记录（就地顺序无关）
+ */
+export const selectPulledRecords = (
+  final: ReadonlyMap<string, SyncRecord>,
+  local: ReadonlyMap<string, SyncRecord>
+): SyncRecord[] => {
+  const pulled: SyncRecord[] = []
+  for (const [key, record] of final) {
+    const mine = local.get(key)
+    if (
+      !mine ||
+      compareRecords(record, mine) > 0 ||
+      (record.deletedAt != null && mine.deletedAt == null)
+    ) {
+      pulled.push(record)
+    }
+  }
+  return pulled
+}
+
+/**
  * 会话已删除时，其消息记录一律墓碑化。
  * 墓碑字段只由会话墓碑推导（不看消息自己的时间戳），因此各端算出完全相同的记录，
  * 不会出现「A 端墓碑、B 端活记录」互相推翻的来回同步。

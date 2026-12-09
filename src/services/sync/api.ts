@@ -305,6 +305,35 @@ export type PushResult = {
   rejected: number
 }
 
+/**
+ * 用本机的设备令牌做一次「服务端还认不认我」的探活。
+ *
+ * 读一次全量（/api/state）是按语义最贴的判据：它正是要身份的那条路由 —— 组存在时
+ * 无论服务端有没有设口令（server.mjs 的 groupProtected 分支）都会要求成员身份。
+ *
+ * 为什么界面需要这个：/api/group 是公开路由，能读到组 ≠ 本机是这个组的成员。
+ * 换组、重装后从备份复原 group.json 都会留下「组成员里有本机 id、但令牌早已作废」的状态，
+ * 那台设备每次同步只会拿到 401。判据里带上这一条，才不会把「未加入」错画成组面板（缺陷 F1）。
+ *
+ * @param serverUrl 服务地址（端点 /api/* 之前）
+ * @param token 本机的设备令牌
+ * @returns true = 认；false = 明确被拒（401/403）；null = 没有结论（连不上、超时等，别据此改判）
+ */
+export const probeDeviceToken = async (
+  serverUrl: string,
+  token: string
+): Promise<boolean | null> => {
+  try {
+    await fetchState(serverUrl, token)
+    return true
+  } catch (error) {
+    if (error instanceof SyncError && (error.status === 401 || error.status === 403)) {
+      return false
+    }
+    return null
+  }
+}
+
 /** 推送变更，返回服务端合并后的全量 */
 export const pushRecords = async (
   serverUrl: string,
@@ -396,8 +425,11 @@ export type CreateGroupResult = {
 export type InviteResult = { invite: InviteInfo; certFingerprint: string | null; pair: PairInfo | null }
 export type JoinGroupResult = { group: GroupInfo; deviceToken: string }
 
-/** 校验服务端返回的组结构；字段缺失按协议错误处理 */
-const parseGroup = (value: unknown): GroupInfo => {
+/**
+ * 校验服务端返回的组结构；字段缺失按协议错误处理。
+ * 导出给 phoneHost.ts 用：安卓主机回的组 JSON 与电脑版 /api/group 形状相同，不该有第二份解析。
+ */
+export const parseGroup = (value: unknown): GroupInfo => {
   const group = asObject(value)
   if (
     typeof group.groupId !== 'string' ||
@@ -432,7 +464,8 @@ const parseGroup = (value: unknown): GroupInfo => {
   }
 }
 
-const parseInvite = (value: unknown): InviteInfo => {
+/** 校验配对码结构；导出理由同 parseGroup */
+export const parseInvite = (value: unknown): InviteInfo => {
   const invite = asObject(value)
   if (typeof invite.code !== 'string' || typeof invite.expiresAt !== 'number') {
     throw new SyncError('syncErrorResponse')
@@ -447,7 +480,7 @@ const parseInvite = (value: unknown): InviteInfo => {
  * 字段在但形状不对 → 也按 null 处理而不是报错：二维码是锦上添花，
  * 不能因为它的字段变形就把「建组成功」变成一次失败。
  */
-const parsePair = (value: unknown): PairInfo | null => {
+export const parsePair = (value: unknown): PairInfo | null => {
   if (value === null || value === undefined) {
     return null
   }

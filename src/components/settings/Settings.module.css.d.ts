@@ -57,6 +57,12 @@ declare const styles: {
   readonly "fieldInput": string;
   readonly "fieldTextarea": string;
   readonly "promptEditorFooter": string;
+  readonly "section": string;
+  readonly "sectionHead": string;
+  readonly "sectionTitle": string;
+  readonly "sectionDescription": string;
+  readonly "advanced": string;
+  readonly "advancedSummary": string;
+  readonly "advancedBody": string;
 };
 export = styles;
-

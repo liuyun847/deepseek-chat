@@ -7,7 +7,7 @@ import {
   IconEditOutline16,
   IconFollowsystemOutline16,
   IconLightOutline16,
-  IconRefreshOutline16,
+  IconLinkOutline16,
   IconSettingsOutline16,
   IconUploadOutline14,
 } from '../base/icons.js'
@@ -40,6 +40,8 @@ import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
 import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
+import { HostSettings } from './HostSettings.js'
+import { SettingsSectionTitle } from './SettingsSection.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import { SyncSettings } from './SyncSettings.js'
 import { SystemPromptSettings } from './SystemPromptSettings.js'
@@ -47,7 +49,8 @@ import styles from './Settings.module.css'
 
 /**
  * 设置弹窗：分「通用设置」（主题、字体大小、语言、位置、模型、推理强度）、「系统提示词」（提示词库）、
- * 「多端同步」（服务地址、设备名、测试连接、同步）与「数据管理」（API Key、导入、导出、删除）。
+ * 「设备与同步」（上半：本机作为手机数据主机；下半：多端同步的配对、群组与自动同步）与
+ * 「数据管理」（API Key、导入、导出、删除）。
  * 桌面端为居中弹窗、左侧导航；移动端为底部弹层、导航横排在内容上方
  */
 export const SettingsDialog = () => {
@@ -55,7 +58,20 @@ export const SettingsDialog = () => {
   return open ? <SettingsContent /> : null
 }
 
-const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode }[] = [
+/** 设置分组项：value 是 tab 的选中值，icon 用仓库里现成的 16px 图标 */
+type SectionItem = { value: SettingsSection; label: TranslationKey; icon: ReactNode }
+
+/**
+ * 本次要显示的设置分组。
+ *
+ * 「多端同步」与「手机主机」已合并成一项「设备与同步」：两者本来说是同一件事的两面
+ * （谁在同步、本机是不是主机），分成两个 tab 只会让人在两个页面之间找开关。
+ * 「手机主机」那半只在安卓壳里有内容（浏览器里没有 window.__dsHost），但页面本身保留，
+ * 让用户在浏览器里也能看到「本机不是主机」的说明，而不是整项消失。
+ *
+ * @returns 分组列表：通用 / 系统提示词 / 设备与同步 / 数据管理
+ */
+const buildSections = (): SectionItem[] => [
   {
     value: 'general',
     label: 'settingDialogAsideGeneralOptionLabel',
@@ -69,9 +85,13 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
   {
     value: 'sync',
     label: 'settingDialogAsideSyncOptionLabel',
-    icon: <IconRefreshOutline16 />,
+    icon: <IconLinkOutline16 />,
   },
-  { value: 'data', label: 'settingDialogAsideDataOptionLabel', icon: <IconDataOutline16 /> },
+  {
+    value: 'data',
+    label: 'settingDialogAsideDataOptionLabel',
+    icon: <IconDataOutline16 />,
+  },
 ]
 
 const SettingsContent = () => {
@@ -85,6 +105,7 @@ const SettingsContent = () => {
   const historyDelete = useHistoryDelete()
   const replacingHistory = useChatStore((state) => state.importingHistory)
   const historyBusy = historyImport.busy || historyDelete.busy || replacingHistory
+  const sections = buildSections()
   return (
     <>
       <Modal
@@ -125,8 +146,26 @@ const SettingsContent = () => {
             </>
           ) : section === 'prompts' ? (
             <SystemPromptSettings />
-          ) : section === 'sync' ? (
-            <SyncSettings />
+          ) : section === 'sync' || section === 'host' ? (
+            // 合并页：上半「本机作为主机」，下半「多端同步」；旧的 'host' 选中值仍指向这里。
+            // 两半各包一个 <section> + 小标题：两块内容语义不同（一个是本机当主机，一个是多端同步），
+            // 光靠上下堆叠分不出归属；指纹/端口/口令那些配错就整片不可用的细节收进各段的「高级」。
+            <>
+              <section className={styles.section} data-ds-section="host">
+                <SettingsSectionTitle
+                  label={t('settingsHostSectionTitle')}
+                  description={t('settingsHostSectionDescription')}
+                />
+                <HostSettings />
+              </section>
+              <section className={styles.section} data-ds-section="sync">
+                <SettingsSectionTitle
+                  label={t('settingsSyncSectionTitle')}
+                  description={t('settingsSyncSectionDescription')}
+                />
+                <SyncSettings />
+              </section>
+            </>
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />

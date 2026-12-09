@@ -726,3 +726,114 @@
     height: 40px;
   }
 }
+
+/** 合并页里的一段（本机作为主机 / 多端同步）：标题 + 面板整体不参与收缩 */
+.section {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+/**
+ * 「设备与同步」合并页的分区标题。
+ * 两个分区（本机作为主机 / 多端同步）各一段，替代合并前的两个导航项。
+ */
+.sectionHead {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 20px 0 6px;
+  box-shadow: inset 0 -1px 0 0 var(--dsw-alias-border-l2-darkmode-thin);
+
+  /* 内容区第一段标题不该再顶出一块空白 */
+  &:first-child {
+    padding-top: 6px;
+  }
+}
+
+.sectionTitle {
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--ds-fs-15);
+  font-weight: 500;
+  line-height: var(--ds-lh-24);
+}
+
+.sectionDescription {
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--ds-fs-12);
+  line-height: var(--ds-lh-18);
+}
+
+/**
+ * 「高级」折叠：证书指纹、服务地址、端口、口令这类技术细节默认收起。
+ * 原生 details/summary，展开箭头用 ::after 画，不额外塞图标组件。
+ */
+.advanced {
+  flex-shrink: 0;
+  margin: 6px 0 2px;
+  border-radius: 12px;
+  background-color: transparent;
+
+  &[open] {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.advancedSummary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 12px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--ds-fs-13);
+  line-height: var(--ds-lh-20);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  list-style: none;
+
+  &::-webkit-details-marker {
+    display: none;
+  }
+
+  &::after {
+    content: '›';
+    margin-left: auto;
+    font-size: var(--ds-fs-14);
+    transform: rotate(90deg);
+    transition: transform var(--ds-transition-duration) var(--ds-ease-in-out);
+  }
+
+  &:hover {
+    color: var(--dsw-alias-label-primary);
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--dsw-alias-button-primary-fill);
+  }
+}
+
+.advanced[open] .advancedSummary::after {
+  transform: rotate(-90deg);
+}
+
+.advancedBody {
+  display: flex;
+  flex-direction: column;
+  padding: 0 12px 4px;
+}
+
+/* 折叠区把可用宽度压窄了：标签说明独占一行、控件另起一行，避免说明被挤成一条窄列 */
+.advancedBody .row {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.advancedBody .text {
+  flex: 1 1 100%;
+  padding-right: 0;
+}
