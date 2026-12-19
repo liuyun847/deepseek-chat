@@ -136,7 +136,7 @@ pnpm --config.shell-emulator=true build:web   # 构建不含内置 key 的前端
 - **API Key：** 优先读环境变量 `DS_API_KEY`，其次读 `.secrets\api-key.txt` 的首行（已被 git 忽略）。两处都没有时静态页面仍可打开，但 API 代理路由会返回 503 并提示如何配置；`/api/health` 只报告是否已配置密钥，不回显密钥。浏览器拿不到 key，由服务端在转发时注入。
 - **只监听回环：** 服务拒绝 `0.0.0.0` 这样的非回环 `HOST`。它会把服务端密钥借给该页面使用，因此不能暴露到局域网。
 - **请求防护：** 代理路由校验 `Origin` 和 `Host`，防止其它网站借本机服务消耗密钥；请求体上限为 20 MB（同步路由为 32 MB）。网页抓取只接受公网 `http`/`https` 地址，拒绝回环、私有网段和云元数据地址，并限制体积、时间、重定向次数与字符集。
-- **同步：** `sync-server` 在 7788 运行时，`/sync/api/*` 会转发给它，同步服务地址留空就走这条路。局域网模式下，请求没带凭证时由代理补上 `.secrets\sync-token.txt`（读不到则用 `SYNC_TOKEN`）里的口令；同步服务没启动时，设置页会直接提示服务未运行。
+- **同步：** `sync-server` 在 7788 运行时，`/sync/api/*` 会转发给它，同步服务地址留空就走这条路。局域网模式下，请求没带凭证时由代理补上 `.secrets\sync-token.txt`（读不到则用 `SYNC_TOKEN`）里的口令；同步服务没启动时，设置页会直接提示服务未运行。 `SYNC_UPSTREAM` 用来覆盖本机代理转发的同步服务地址，只接受回环地址的 `http://` 或 `https://` URL。这个变量只表示目标地址；不要把用户名、密码或令牌写进 URL。
 - **内置密钥提示：** 用默认 `build` 产物且其中带有内置 key 时，页面顶部会出现可关闭的黄色提示条，提醒内置 key 只适合本机自用；`build:web` 的产物不含 key，也不会显示这条提示。
 - **Windows 自启（可选，需自行布置）：** 仓库脚本不会创建开机启动项。若本机已经有 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\deepseek-chat-web.vbs`，它可以每次登录时用无窗口的 Windows PowerShell 5.1 调用 `local-server\start.ps1`；把文件改名为 `.vbs.disabled` 即可停用。日志在 `local-server\logs\`（`start.log` 与 `server.log`）。仓库里没有这个 `.vbs` 文件，也没有创建它的安装脚本。
 
